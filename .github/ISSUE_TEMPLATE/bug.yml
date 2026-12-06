@@ -1,0 +1,55 @@
+name: Bug report
+description: Something in RoHand does not work as documented
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Security problems are not reported here. See SECURITY.md.
+        Remove API keys, tokens and private file contents from anything you paste.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you did, what you expected, and what happened instead.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. rohand --provider anthropic
+        2. ...
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: RoHand version
+      description: Output of `rohand --version`
+    validations:
+      required: true
+  - type: input
+    id: os
+    attributes:
+      label: Operating system and terminal
+      placeholder: macOS 26.7, iTerm2 3.5
+    validations:
+      required: true
+  - type: input
+    id: model
+    attributes:
+      label: Provider and model
+      placeholder: anthropic, claude-opus-5-5 (or a gateway)
+  - type: input
+    id: studio
+    attributes:
+      label: Roblox Studio (for `rohand studio` problems)
+      description: Studio version, and the output of `rohand studio status`
+  - type: textarea
+    id: logs
+    attributes:
+      label: Output or logs
+      description: "`rohand doctor` output helps; it makes no API calls."
+      render: text

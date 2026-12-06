@@ -1,0 +1,45 @@
+[package]
+name = "rohand"
+version = "0.3.0"
+edition = "2024"
+rust-version = "1.89"
+description = "RoHand: an agent harness for Roblox development that leaves the decisions to the model; Roblox Studio, place files and Luau are reached from its one bash tool"
+repository = "https://github.com/wenhuizhang00/RoHand"
+license = "MIT"
+default-run = "rohand"
+
+[lib]
+name = "rohand"
+path = "src/lib.rs"
+
+[[bin]]
+name = "rohand"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1.0.105"
+axum = "0.8.9"
+base64 = "0.23.1"
+chrono = "0.4.45"
+clap = { version = "4.6.10", features = ["derive"] }
+dirs = "7.0.0"
+full_moon = { version = "3.1.0", features = ["luau"] }
+futures-util = "0.3.34"
+hex = "0.4.3"
+libc = "0.2.191"
+rbx_binary = "3.0.1"
+rbx_dom_weak = "4.2.0"
+rbx_reflection = "7.0.0"
+rbx_reflection_database = "3.0.1"
+rbx_types = "3.1.0"
+rbx_xml = "3.0.1"
+reqwest = { version = "0.13.5", features = ["json", "stream"] }
+rustyline = "17.0.2"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = { version = "1.0.154", features = ["preserve_order"] }
+sha2 = "0.11.3"
+tempfile = "3"
+tokio = { version = "1.54.1", features = ["full"] }
+tokio-util = "0.7.20"
+uuid = { version = "1.29.3", features = ["v4"] }
+

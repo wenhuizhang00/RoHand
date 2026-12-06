@@ -1,0 +1,21 @@
+name: Question
+description: Help using RoHand
+labels: [question]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        The [usage guide](https://github.com/wenhuizhang00/RoHand/blob/main/docs/usage.md), the
+        [Roblox guide](https://github.com/wenhuizhang00/RoHand/blob/main/docs/roblox.md) and
+        [configuration](https://github.com/wenhuizhang00/RoHand/blob/main/docs/config.md) answer most questions.
+  - type: textarea
+    id: question
+    attributes:
+      label: Your question
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: RoHand version
+      description: Output of `rohand --version`

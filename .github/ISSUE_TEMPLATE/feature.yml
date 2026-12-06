@@ -1,0 +1,28 @@
+name: Feature request
+description: Something RoHand could do for the person at the keyboard
+labels: [enhancement]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        RoHand's design rule is "minimal for the model, complete for the human". Features that decide something for the
+        model (plan modes, todo tools, sub-agents, compaction on by default, approval prompts) are out of scope;
+        Roblox capabilities are commands the model runs from bash, not new tools. See CONTRIBUTING.md.
+  - type: textarea
+    id: problem
+    attributes:
+      label: What you are trying to do
+      description: The task or situation, and what gets in the way today.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: What you would like
+      description: The change you have in mind, and how you would use it.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives you considered
