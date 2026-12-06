@@ -66,6 +66,9 @@ downgrade levels to fit a model; an unsupported level can return a provider erro
 Provider-specific field names still differ (Claude: adaptive thinking with an effort; Chat Completions:
 `reasoning_effort`, or the service's own field). `null` omits it, for models without reasoning.
 
+A [known model](usage.md#known-models) whose name ends in a level (`gpt-5.6-sol-low`, `claude-opus-5-5-max`) is
+always asked for that level, whatever `reasoning_effort` says; `gpt-5.5-extra-high` is asked for `xhigh`.
+
 ### Progress updates
 
 Interactive sessions give brief progress updates by default: one short sentence before the first command, then

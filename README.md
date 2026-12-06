@@ -143,6 +143,10 @@ rohand luau check src                                     # Luau syntax errors
 `/model` switches the model, and the provider with it, in a running session. `rohand check` confirms a provider works
 end to end with a tiny live run.
 
+RoHand knows Claude Fable 5.2, Opus 5.5 and Sonnet 5.5, Composer 2.5, Gemini 4 Neon, GPT-5.5, GPT-5.6, GPT-6.2, Kimi K3
+and Muse Wonder 1.0 by name, at each effort level (`gpt-5.6-sol-low`): `/model` lists them, and the effort in the name
+is the one sent ([Known models](docs/usage.md#known-models)).
+
 ## Security
 
 RoHand is a local tool that acts with your permissions. It has no sandbox and no approval prompt: you draw the

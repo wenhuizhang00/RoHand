@@ -56,7 +56,7 @@ src/session.rs         sessions on disk, settings, gateways, trust, skills and t
 src/roblox/            studio.rs (bridge, client, plugin installer), plugin.luau (the Studio plugin), rbx.rs (place
                        and model files), luau.rs (syntax checks), mod.rs (the <roblox> section)
 src/snapshots.rs       /undo; hooks.rs, mcp.rs, compaction.rs, progress.rs, usercommands.rs, inputs.rs, export.rs,
-                       stats.rs, trace.rs, pricing.rs
+                       stats.rs, trace.rs, pricing.rs, models.rs (the models known by name)
 tests/                 offline tests against scripted fake model APIs, a scripted Studio plugin, and real git
 install.sh             the installer: rustup when needed, then cargo install
 ```

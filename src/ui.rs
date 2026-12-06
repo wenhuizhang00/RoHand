@@ -15,7 +15,7 @@ use crate::providers::Provider;
 use crate::roblox::studio;
 use crate::session::{self, Overrides};
 use crate::snapshots::Snapshots;
-use crate::{VERSION, auth, hooks, util};
+use crate::{VERSION, auth, hooks, models, util};
 
 // ---- styling ---------------------------------------------------------------------------------------------------- //
 
@@ -288,7 +288,8 @@ pub fn with_interrupt<F: std::future::Future>(
 
 const HELP: &str = "\
 Commands:
-  /model [NAME] [PROVIDER]  show or switch the model (PROVIDER: openai-responses, anthropic, openai-chat)
+  /model [NAME] [PROVIDER]  show the model and the known ones, or switch (PROVIDER: openai-responses, anthropic,
+                            openai-chat)
   /effort [LEVEL]           show or set the reasoning effort (none, low, medium, high, xhigh, max, default)
   /thinking                 show or hide the model's reasoning summaries
   /context                  open the model's editable transcript in $EDITOR
@@ -424,6 +425,15 @@ fn last_reply(dir: &Path) -> Option<String> {
         crate::export::Entry::Assistant(t) => Some(t),
         _ => None,
     })
+}
+
+/// The models RoHand knows by name, as `/model` lists them.
+fn known_models(style: Style) -> String {
+    let mut out = String::from("\nKnown models:\n");
+    for line in models::listing() {
+        out.push_str(&format!("  {line}\n"));
+    }
+    out + &style.dim("/model NAME switches to one of these, or to any other model the service serves.")
 }
 
 /// A numbered list of sessions to pick from; None when the person picks none.
@@ -714,10 +724,14 @@ impl Repl {
                 self.say(&style.dim("A new session starts with your next message."));
             }
             "/model" => match (self.agent.as_mut(), args.first()) {
-                (Some(a), None) => println!("{} ({}, effort {})", a.cfg.model, a.cfg.provider, a.cfg.effort()),
+                (Some(a), None) => {
+                    println!("{} ({}, effort {})", a.cfg.model, a.cfg.provider, a.cfg.effort());
+                    self.say(&known_models(style));
+                }
                 (None, None) => {
                     let cfg = session::new_config(&self.cwd, &self.over);
                     println!("{} ({}, effort {})", cfg.model, cfg.provider, cfg.effort());
+                    self.say(&known_models(style));
                 }
                 (Some(a), Some(model)) => {
                     let provider = match args.get(1).map(|p| Provider::from_name(p)) {
@@ -749,18 +763,30 @@ impl Repl {
                     println!("{}", style.dim(&format!("Model for the new session: {model}")));
                 }
             },
-            "/effort" => match (self.agent.as_mut(), args.first().map(|s| s.to_string())) {
-                (Some(a), Some(l)) => {
-                    a.set_effort(if l == "default" { None } else { Some(l) });
-                    println!("{}", style.dim(&format!("Effort: {}", a.cfg.effort())));
+            "/effort" => {
+                let model = match &self.agent {
+                    Some(a) => a.cfg.model.clone(),
+                    None => session::new_config(&self.cwd, &self.over).model,
+                };
+                match (self.agent.as_mut(), args.first().map(|s| s.to_string()), models::effort_in_name(&model)) {
+                    (_, Some(_), Some(effort)) => println!(
+                        "{}",
+                        style.dim(&format!(
+                            "{model} is called at {effort} effort, as its name says; /model picks another."
+                        ))
+                    ),
+                    (Some(a), Some(l), None) => {
+                        a.set_effort(if l == "default" { None } else { Some(l) });
+                        println!("{}", style.dim(&format!("Effort: {}", a.cfg.effort())));
+                    }
+                    (None, Some(l), None) => {
+                        println!("{}", style.dim(&format!("Effort for the new session: {l}")));
+                        self.over.effort = Some(l);
+                    }
+                    (Some(a), None, _) => println!("{}", a.cfg.effort()),
+                    (None, None, _) => println!("{}", session::new_config(&self.cwd, &self.over).effort()),
                 }
-                (None, Some(l)) => {
-                    println!("{}", style.dim(&format!("Effort for the new session: {l}")));
-                    self.over.effort = Some(l);
-                }
-                (Some(a), None) => println!("{}", a.cfg.effort()),
-                (None, None) => println!("{}", session::new_config(&self.cwd, &self.over).effort()),
-            },
+            }
             "/thinking" => {
                 self.show_reasoning = !self.show_reasoning;
                 if let Some(a) = self.agent.as_mut() {

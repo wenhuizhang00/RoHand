@@ -48,6 +48,35 @@ only) and sends nothing until one is there; a headless run says what is missing 
 Choose a frontier model, such as GPT-6-astra, Claude Opus 5.5 or Gemini 4 Carbon. RoHand leaves the decisions to the
 model, so a lower-tier model can do better in a harness that decides more for it.
 
+### Known models
+
+RoHand knows these models by name, and `/model` lists them. Most names are a base model at one reasoning effort:
+`gpt-5.6-sol-low` is GPT-5.6 Sol at low effort. RoHand sends the name as it is and asks for the level the name says,
+whatever `--effort`, `/effort` or `reasoning_effort` say (`extra-high` is sent as `xhigh`). The meter uses the base
+model's price and context window; Composer 2.5 Fast is priced on its own.
+
+| Model | Names |
+|---|---|
+| Claude Fable 5.2 | `claude-fable-5-2-low`, `-medium`, `-high`, `-xhigh`, `-max` |
+| Claude Opus 5.5 | `claude-opus-5-5-low`, `-medium`, `-high`, `-xhigh`, `-max` |
+| Claude Sonnet 5.5 | `claude-sonnet-5-5-low`, `-medium`, `-high`, `-xhigh`, `-max` |
+| Composer 2.5 | `composer-2.5`, `composer-2.5-fast` |
+| Gemini 4 Neon | `gemini-4-neon-low`, `-medium`, `-high`, `-xhigh` |
+| GPT-5.5 | `gpt-5.5-none`, `-low`, `-medium`, `-high`, `-extra-high` |
+| GPT-5.6 Luna | `gpt-5.6-luna-none`, `-low`, `-medium`, `-high`, `-xhigh`, `-max` |
+| GPT-5.6 Sol | `gpt-5.6-sol-none`, `-low`, `-medium`, `-high`, `-xhigh`, `-max` |
+| GPT-5.6 Terra | `gpt-5.6-terra-none`, `-low`, `-medium`, `-high`, `-xhigh`, `-max` |
+| GPT-6.2 Astra | `gpt-6.2-astra-low`, `-medium`, `-high`, `-xhigh`, `-max` |
+| GPT-6.2 Sol | `gpt-6.2-sol-low`, `-medium`, `-high`, `-xhigh`, `-max` |
+| Kimi K3 | `kimi-k3-low`, `-high`, `-max` |
+| Muse Wonder 1.0 | `muse-wonder-1.0-minimal`, `-low`, `-medium`, `-high`, `-xhigh`, `-max` |
+
+A name with an effort level is not the vendor's own model ID: it works through a [gateway](gateway.md) or another
+service that offers the model under that name. Through a gateway, Claude names take the Messages API, Gemini names
+Chat Completions, and the rest the Responses API. With a vendor's own API, use the base name (`gpt-5.6-sol`) and
+`--effort`. Any other model name works too: RoHand sends it unchanged, and the meter shows no cost for a model it has
+no price for.
+
 `"provider": "anthropic"` in `~/.rohand/config.json` makes a provider the default, and so does
 `rohand login anthropic --default`. The first key you save decides it by itself. A saved key is kept in
 `~/.rohand/auth.json`, which only your account can read; a key in the environment is passed on to commands. Every
@@ -73,8 +102,8 @@ An image file named in a message (dragged into the terminal, quoted, or typed: `
 
 | Command | What it does |
 |---|---|
-| `/model [NAME] [PROVIDER]` | show or switch the model; through a gateway the name picks the API |
-| `/effort [LEVEL]` | show or set the reasoning effort (`none`, `low`, `medium`, `high`, `xhigh`, `max`, `default`) |
+| `/model [NAME] [PROVIDER]` | show the model and the [known models](#known-models), or switch; through a gateway the name picks the API |
+| `/effort [LEVEL]` | show or set the reasoning effort (`none`, `low`, `medium`, `high`, `xhigh`, `max`, `default`); a known model's name keeps its own |
 | `/thinking` | show or hide the model's reasoning summaries |
 | `/init`, `/review` | ask the model to write an `AGENTS.md` for this repository, or to review the uncommitted changes |
 | `/context` | open the model's editable transcript in `$VISUAL` or `$EDITOR` |

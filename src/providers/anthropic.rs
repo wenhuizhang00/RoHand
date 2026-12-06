@@ -288,7 +288,7 @@ pub fn prepare(req: &Request) -> Prepared {
     let effort = cfg.effort();
     if !old && matches!(effort.as_str(), "none" | "off") {
         body.insert("thinking".into(), json!({"type": "disabled"}));
-    } else if !old && cfg.reasoning_effort.is_some() {
+    } else if !old && cfg.request_effort().is_some() {
         let mut thinking = json!({"type": "adaptive"});
         if cfg.reasoning_summary.is_some() {
             thinking["display"] = json!("summarized");

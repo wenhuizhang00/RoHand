@@ -14,6 +14,7 @@ pub mod export;
 pub mod hooks;
 pub mod inputs;
 pub mod mcp;
+pub mod models;
 pub mod pricing;
 pub mod progress;
 pub mod providers;
