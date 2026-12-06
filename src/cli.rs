@@ -20,7 +20,7 @@ use crate::{VERSION, auth, util};
 #[command(
     name = "rohand",
     version,
-    about = "Freehand for Roblox: an agent harness that leaves the decisions to the model",
+    about = "RoHand: an agent harness for Roblox development that leaves the decisions to the model",
     long_about = "RoHand gives a frontier model a short descriptive prompt, one bash tool, a transcript it edits \
                   itself, and a meter after every turn. Roblox Studio, place files and Luau are reached from that one \
                   tool through `rohand studio`, `rohand rbx` and `rohand luau`.\n\nWith no subcommand: an interactive \
@@ -33,8 +33,8 @@ struct Cli {
     /// Continue the most recent session in this directory
     #[arg(short = 'c', long = "continue")]
     cont: bool,
-    /// Resume the session whose id starts with ID
-    #[arg(long, value_name = "ID")]
+    /// Resume the session whose id starts with ID; without an ID, pick one of this folder's sessions
+    #[arg(long, value_name = "ID", num_args = 0..=1, default_missing_value = "")]
     resume: Option<String>,
     /// Headless: one JSON event per line on stdout
     #[arg(long)]
@@ -81,6 +81,12 @@ enum Command {
         /// Make this service the default for new sessions
         #[arg(long)]
         default: bool,
+    },
+    /// Upgrade RoHand with cargo, from the source it was installed from
+    Update {
+        /// Print the command instead of running it
+        #[arg(long)]
+        dry_run: bool,
     },
     /// Remove a saved API key
     Logout {
@@ -140,8 +146,10 @@ enum Command {
     /// The skills a session here is told about
     Skills,
     /// MCP servers: list, add, remove; `tools` and `call` reach one from a command
-    #[command(subcommand)]
-    Mcp(McpCommand),
+    Mcp {
+        #[command(subcommand)]
+        cmd: Option<McpCommand>,
+    },
     /// Token use over the last days: RoHand, and Codex and Claude Code from their local logs
     Stats {
         #[arg(long, default_value_t = 7.0)]
@@ -346,6 +354,12 @@ pub fn main() -> i32 {
         },
         None => std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
     };
+    // An unreadable settings file stops everything that reads or writes it, rather than being replaced by defaults.
+    let reads_settings = !matches!(&cli.command, Some(Command::Rbx(_) | Command::Luau(_)));
+    if reads_settings && let Err(problem) = session::read_settings() {
+        eprintln!("rohand: {problem}");
+        return 2;
+    }
     let over = Overrides {
         model: cli.model.clone(),
         provider: cli.provider.clone(),
@@ -358,6 +372,7 @@ pub fn main() -> i32 {
             login(service, key_env, over.api_base.clone(), over.model.clone(), default)
         }
         Some(Command::Logout { name }) => logout(name),
+        Some(Command::Update { dry_run }) => update(dry_run),
         Some(Command::Status) => status(),
         Some(Command::Doctor) => doctor(),
         Some(Command::Sessions { action, id, all, limit, output, html, yes }) => {
@@ -369,7 +384,7 @@ pub fn main() -> i32 {
         Some(Command::Models { service }) => commands::models(&cwd, service.as_deref(), &over),
         Some(Command::Check { service }) => commands::check(&cwd, service.as_deref(), &over),
         Some(Command::Skills) => commands::skills(&cwd),
-        Some(Command::Mcp(cmd)) => match cmd {
+        Some(Command::Mcp { cmd }) => match cmd.unwrap_or(McpCommand::List) {
             McpCommand::List => commands::mcp_list(),
             McpCommand::Add { name, url, headers, env, argv } => commands::mcp_add(&name, url, &headers, &env, &argv),
             McpCommand::Remove { name } => commands::mcp_remove(&name),
@@ -396,8 +411,29 @@ pub fn main() -> i32 {
         Some(Command::Rbx(cmd)) => rbx_command(cmd),
         Some(Command::Luau(LuauCommand::Check { paths })) => luau::check_paths(&paths),
         None => {
-            let mut resume = match resume_dir(&cwd, cli.cont, cli.resume.as_deref()) {
-                Ok(r) => r,
+            let pick = cli.resume.as_deref() == Some("");
+            if pick && cli.print.is_some() {
+                eprintln!("rohand: with -p, pass the session: --resume ID (`rohand sessions` lists them)");
+                return 2;
+            }
+            let picked = if pick {
+                let here = cwd.to_string_lossy().to_string();
+                let found: Vec<session::SessionInfo> =
+                    session::all_sessions().into_iter().filter(|s| s.cwd == here).take(15).collect();
+                let Ok(mut editor) = rustyline::DefaultEditor::new() else {
+                    eprintln!("rohand: could not open the terminal");
+                    return 2;
+                };
+                match ui::pick_session(&found, &mut editor, Style::detect(std::io::stdout().is_terminal())) {
+                    Some(dir) => Some(dir),
+                    None => return 0,
+                }
+            } else {
+                None
+            };
+            let resume_id = if pick { None } else { cli.resume.as_deref() };
+            let mut resume = match resume_dir(&cwd, cli.cont, resume_id) {
+                Ok(r) => r.or(picked),
                 Err(e) => {
                     eprintln!("rohand: {e}");
                     return 2;
@@ -443,6 +479,47 @@ fn resume_dir(cwd: &Path, cont: bool, resume: Option<&str>) -> Result<Option<Pat
             .ok_or_else(|| "no earlier session in this directory".into());
     }
     Ok(None)
+}
+
+const UNTRUSTED_HEADLESS: &str = "This folder is not trusted, so its AGENTS.md and project skills are left out. To load \
+them, run `rohand` here once and trust the folder.";
+
+const SOURCE: &str = "https://github.com/wenhuizhang00/RoHand";
+
+/// Upgrade with cargo from the source RoHand was installed from (`ROHAND_INSTALL_SPEC`: a checkout or another URL).
+fn update(dry_run: bool) -> i32 {
+    let exe = std::env::current_exe().ok().and_then(|p| p.canonicalize().ok());
+    if exe.as_ref().is_some_and(|p| p.components().any(|c| c.as_os_str() == "target")) {
+        println!("This RoHand is a build in a source checkout: `git pull && cargo build --release` there updates it.");
+        return 0;
+    }
+    let spec =
+        std::env::var("ROHAND_INSTALL_SPEC").ok().filter(|s| !s.trim().is_empty()).unwrap_or_else(|| SOURCE.into());
+    let mut args = vec!["install".to_string(), "--locked".into(), "--force".into()];
+    if Path::new(&spec).is_dir() {
+        args.extend(["--path".into(), spec.clone()]);
+    } else {
+        args.extend(["--git".into(), spec.clone()]);
+    }
+    println!("cargo {}", args.join(" "));
+    if dry_run {
+        return 0;
+    }
+    if util::which("cargo").is_none() {
+        eprintln!("rohand update needs cargo (https://rustup.rs), or run install.sh again");
+        return 1;
+    }
+    match std::process::Command::new("cargo").args(&args).status() {
+        Ok(s) if s.success() => {
+            println!("Updated. If the Studio plugin is installed, `rohand studio install` refreshes it too.");
+            0
+        }
+        Ok(s) => s.code().unwrap_or(1),
+        Err(e) => {
+            eprintln!("rohand update: {e}");
+            1
+        }
+    }
 }
 
 fn studio_port() -> u16 {
@@ -514,10 +591,10 @@ fn headless(cwd: &Path, task: &str, over: Overrides, resume: Option<PathBuf>, js
     let dir = match resume {
         Some(d) => d,
         None => {
-            if !trusted && !session::project_files(cwd).is_empty() {
-                eprintln!(
-                    "rohand: this folder is not trusted, so its AGENTS.md is left out (`rohand trust` changes that)"
-                );
+            let own_skills = session::skills(cwd, true).len() != session::skills(cwd, false).len();
+            if !trusted && (!session::project_files(cwd).is_empty() || own_skills) {
+                // Nobody is asked here, so without this line the project's instructions would just quietly be missing.
+                eprintln!("{UNTRUSTED_HEADLESS}");
             }
             let dir = match session::create(cwd, false, &over) {
                 Ok(d) => d,
@@ -586,13 +663,11 @@ fn headless(cwd: &Path, task: &str, over: Overrides, resume: Option<PathBuf>, js
         );
     } else {
         eprintln!("{}", ui::footer(&agent, Style::detect(std::io::stderr().is_terminal())));
+        // The answer is what stdout is for: `x=$(rohand -p ...)` must not take an error for one.
         if exit_code(&status) == 0 {
             println!("{summary}");
         } else {
             eprintln!("rohand: {status}: {summary}");
-            if !summary.is_empty() {
-                println!("{summary}");
-            }
         }
     }
     exit_code(&status)
@@ -608,6 +683,31 @@ fn login(
     default: bool,
 ) -> i32 {
     let names: Vec<&str> = commands::SERVICES.iter().map(|s| s.name).collect();
+    if let (None, Some(env)) = (&service, &key_env) {
+        // A key under a name of the person's choosing (a gateway's, a local server's); the default stays as it is.
+        let key = match auth::read_secret(&format!("API key to save as {env} (typed unseen): ")) {
+            Ok(k) if !k.is_empty() => k,
+            _ => {
+                eprintln!("rohand: no key entered; nothing saved");
+                return 1;
+            }
+        };
+        let mut store = auth::Store::load();
+        store.api_keys.insert(env.clone(), key);
+        return match store.save() {
+            Ok(()) => {
+                println!(
+                    "Saved {env} in {}. Sessions use it with --api-key-env {env} (or `api_key_env`).",
+                    auth::path().display()
+                );
+                0
+            }
+            Err(e) => {
+                eprintln!("rohand: could not save the key: {e}");
+                1
+            }
+        };
+    }
     let service = match service {
         Some(s) => s,
         None => {
@@ -774,94 +874,128 @@ fn status() -> i32 {
     0
 }
 
+/// Offline self-check of the environment and security: no API calls, no cost.
 fn doctor() -> i32 {
-    let style = Style::detect(std::io::stdout().is_terminal());
-    let mut problems = 0;
-    let mut check = |ok: bool, good: String, bad: String| {
-        if ok {
-            println!("{} {good}", style.green("✓"));
-        } else {
-            problems += 1;
-            println!("{} {bad}", style.yellow("!"));
+    let mut ok = true;
+    let mut row = |passed: Option<bool>, label: &str, detail: String| {
+        if passed == Some(false) {
+            ok = false;
         }
+        let mark = match passed {
+            Some(true) => "✓",
+            Some(false) => "✗",
+            None => "!",
+        };
+        println!("  {mark} {label:<16} {detail}");
     };
-    let home = util::home();
-    check(true, format!("home: {}", home.display()), String::new());
-    let auth_path = auth::path();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        if let Ok(meta) = std::fs::metadata(&auth_path) {
-            let mode = meta.permissions().mode() & 0o777;
-            check(
-                mode & 0o077 == 0,
-                format!("{} is private ({mode:o})", auth_path.display()),
-                format!("{} is readable by others ({mode:o}): chmod 600 it", auth_path.display()),
-            );
+    println!("RoHand {VERSION} doctor ({}, {})", std::env::consts::OS, std::env::consts::ARCH);
+    match std::process::Command::new("git").arg("--version").output() {
+        Ok(out) if out.status.success() => {
+            row(Some(true), "git", String::from_utf8_lossy(&out.stdout).trim().to_string())
         }
+        _ => row(None, "git", "not found (/undo snapshots disabled)".into()),
     }
+    let shell = util::which("bash").or_else(|| util::which("sh"));
+    row(
+        Some(shell.is_some()),
+        "shell",
+        shell.map(|p| p.display().to_string()).unwrap_or_else(|| "neither bash nor sh found on PATH".into()),
+    );
     let cwd = std::env::current_dir().unwrap_or_default();
     let cfg = session::new_config(&cwd, &Overrides::default());
     let key = cfg.auth == "none" || auth::api_key(&cfg.api_key_env()).is_some();
-    check(
-        key,
-        format!("a key for {} (${})", cfg.provider, cfg.api_key_env()),
-        format!("no key for {} (${}): `rohand login`", cfg.provider, cfg.api_key_env()),
+    row(
+        Some(key),
+        "credentials",
+        if key {
+            format!("configured ({}, ${})", cfg.provider, cfg.api_key_env())
+        } else {
+            "not configured — run `rohand login` or set an API key".into()
+        },
     );
-    check(
-        util::which("bash").is_some(),
-        "bash is on PATH".into(),
-        "bash is not on PATH: the model's one tool needs it".into(),
+    #[cfg(unix)]
+    for path in [auth::path(), util::home().join("studio").join("token")] {
+        use std::os::unix::fs::PermissionsExt;
+        if let Ok(meta) = std::fs::metadata(&path) {
+            let mode = meta.permissions().mode() & 0o777;
+            let safe = mode & 0o077 == 0;
+            let name = path.file_name().unwrap_or_default().to_string_lossy().to_string();
+            let fix = if safe { String::new() } else { format!(" (too open; run `chmod 600 {}`)", path.display()) };
+            row(Some(safe), &name, format!("mode {mode:o}{fix}"));
+        }
+    }
+    let proxies: Vec<String> = ["HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "NO_PROXY"]
+        .iter()
+        .filter_map(|k| std::env::var(k).ok().filter(|v| !v.is_empty()).map(|v| format!("{k}={v}")))
+        .collect();
+    row(Some(true), "proxy", if proxies.is_empty() { "none".into() } else { proxies.join(", ") });
+    let editor = std::env::var("VISUAL").or_else(|_| std::env::var("EDITOR")).unwrap_or_else(|_| "unset".into());
+    let clipboard =
+        ["pbcopy", "wl-copy", "xclip", "xsel"].into_iter().find(|c| util::which(c).is_some()).unwrap_or("none");
+    row(Some(true), "tools", format!("editor={editor}, clipboard={clipboard}"));
+    let home = util::home();
+    let sizes: Vec<(&str, u64)> =
+        ["sessions", "trace", "snapshots", "studio"].iter().map(|n| (*n, commands::dir_bytes(&home.join(n)))).collect();
+    let total: u64 = sizes.iter().map(|(_, b)| b).sum();
+    let parts: Vec<String> =
+        sizes.iter().filter(|(_, b)| *b > 0).map(|(n, b)| format!("{n} {}", commands::fmt_bytes(*b))).collect();
+    let big = total > 1_000_000_000;
+    row(
+        if big { None } else { Some(true) },
+        "disk",
+        format!(
+            "{}{}{}",
+            commands::fmt_bytes(total),
+            if parts.is_empty() { " (empty)".into() } else { format!(" ({})", parts.join(", ")) },
+            if big { " — run `rohand gc`" } else { "" }
+        ),
     );
     let tools: Vec<&str> = ["rojo", "lune", "selene", "stylua", "wally", "rokit"]
         .into_iter()
         .filter(|t| util::which(t).is_some())
         .collect();
-    println!(
-        "{} Roblox tools on PATH: {}",
-        style.dim("·"),
-        if tools.is_empty() { "none (the model can install what it needs)".into() } else { tools.join(", ") }
+    row(
+        Some(true),
+        "roblox tools",
+        if tools.is_empty() { "none on PATH (the model can install what it needs)".into() } else { tools.join(", ") },
     );
     match studio::plugins_dir() {
         Some(dir) => {
             let path = dir.join(studio::PLUGIN_FILE);
             let current = studio::build_plugin(studio_port()).ok();
-            let installed = std::fs::read(&path).ok();
-            match (installed, current) {
+            match (std::fs::read(&path).ok(), current) {
                 (Some(a), Some(b)) if a == b => {
-                    check(true, format!("Studio plugin is installed and current ({})", path.display()), String::new())
+                    row(Some(true), "studio plugin", format!("installed and current ({})", path.display()))
                 }
-                (Some(_), _) => check(
-                    false,
-                    String::new(),
-                    format!(
-                        "Studio plugin at {} is from another version or port: `rohand studio install`",
-                        path.display()
-                    ),
+                (Some(_), _) => row(
+                    None,
+                    "studio plugin",
+                    format!("{} is from another version or port: `rohand studio install`", path.display()),
                 ),
                 (None, _) => {
-                    check(false, String::new(), "Studio plugin is not installed: `rohand studio install`".into())
+                    row(None, "studio plugin", "not installed (`rohand studio install` connects Roblox Studio)".into())
                 }
             }
         }
-        None => println!(
-            "{} Studio's Plugins folder is unknown on this OS (`rohand studio install --dir DIR`)",
-            style.dim("·")
+        None => row(
+            None,
+            "studio plugin",
+            "Studio's Plugins folder is unknown here (`rohand studio install --dir DIR`)".into(),
         ),
     }
     let port = studio_port();
     match studio::status_blocking(port, Duration::from_millis(500)) {
         Some(st) => {
             let n = studio::connected(&st).len();
-            check(
-                n > 0,
-                format!("Studio bridge on 127.0.0.1:{port} with {n} Studio session(s) connected"),
-                format!("Studio bridge on 127.0.0.1:{port} is running, but no Studio is connected"),
+            row(
+                if n > 0 { Some(true) } else { None },
+                "studio bridge",
+                format!("127.0.0.1:{port}, {n} Studio session(s) connected"),
             );
         }
-        None => println!("{} Studio bridge is not running; it starts on demand", style.dim("·")),
+        None => row(Some(true), "studio bridge", format!("not running (it starts on demand on 127.0.0.1:{port})")),
     }
-    if problems == 0 { 0 } else { 1 }
+    if ok { 0 } else { 1 }
 }
 
 // ---- Roblox subcommands ----------------------------------------------------------------------------------------- //

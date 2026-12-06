@@ -103,7 +103,7 @@ fn confirm(question: &str) -> bool {
     matches!(line.trim().to_lowercase().as_str(), "y" | "yes")
 }
 
-fn fmt_bytes(n: u64) -> String {
+pub fn fmt_bytes(n: u64) -> String {
     let mut v = n as f64;
     for unit in ["B", "KB", "MB", "GB"] {
         if v < 1024.0 || unit == "GB" {
@@ -191,12 +191,13 @@ pub fn sessions(cwd: &Path, a: SessionsArgs) -> i32 {
             .map(|t| t.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M").to_string())
             .unwrap_or_default();
         let place = if a.all { format!("  {}", s.cwd) } else { String::new() };
+        let title = s.title.unwrap_or_else(|| "(untitled)".into());
         println!(
-            "{}  {when}  {:>4} turns  ${:<6.2}  {}{place}",
+            "{}  {when}  {:>4} calls  {:>6.2}M in  {}{place}",
             s.id,
-            s.turns,
-            s.cost_usd,
-            util::clip(&s.title.unwrap_or_else(|| "(untitled)".into()), 60)
+            s.model_calls,
+            s.input_tokens as f64 / 1e6,
+            util::clip(&title, 60)
         );
     }
     0

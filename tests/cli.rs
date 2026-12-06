@@ -458,3 +458,99 @@ async fn mcp_servers_over_http_get_their_headers_and_session() {
         "{seen:?}"
     );
 }
+
+// ---- aligned with Freehand: gateway, login --key-env, update, headless output ------------------------------------ //
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_gateway_sends_each_model_to_its_api_and_pins_the_account() {
+    let gw = common::fake_routes(vec![
+        ("/v1/responses", vec![responses_reply("from responses")]),
+        ("/v1/messages", vec![common::anthropic_text("from messages")]),
+    ])
+    .await;
+    let env = Env::new();
+    let settings = json!({"gateway": {"api_base": format!("{}/v1", gw.base), "api_key_env": "ROHAND_TEST_KEY",
+                                      "accounts": {"gw-": "team-a"}}});
+    std::fs::write(env.home.path().join("config.json"), settings.to_string()).unwrap();
+
+    let claude = env.run(&["-p", "Hi", "-m", "gw-claude-opus-5-5"], Some("gw-secret")).await;
+    assert!(claude.status.success(), "{}", text(&claude.stderr));
+    assert_eq!(text(&claude.stdout), "from messages\n");
+    let messages = &gw.recorded["/v1/messages"];
+    assert_eq!(messages.bodies.lock().unwrap()[0]["model"], "gw/claude-opus-5-5@team-a");
+    let key = messages.headers.lock().unwrap()[0].get("x-api-key").map(|v| v.to_str().unwrap().to_string());
+    assert_eq!(key.as_deref(), Some("gw-secret"));
+
+    let gpt = env.run(&["-p", "Hi", "-m", "gw-gpt-6-astra"], Some("gw-secret")).await;
+    assert!(gpt.status.success(), "{}", text(&gpt.stderr));
+    assert_eq!(text(&gpt.stdout), "from responses\n");
+    let responses = &gw.recorded["/v1/responses"];
+    assert_eq!(responses.bodies.lock().unwrap()[0]["model"], "gw/gpt-6-astra@team-a");
+    let auth = responses.headers.lock().unwrap()[0].get("authorization").map(|v| v.to_str().unwrap().to_string());
+    assert_eq!(auth.as_deref(), Some("Bearer gw-secret"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn login_key_env_saves_a_key_and_leaves_the_default_alone() {
+    let env = Env::new();
+    let mut cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_rohand"));
+    cmd.args(["login", "--key-env", "GATEWAY_API_KEY"])
+        .env("ROHAND_HOME", env.home.path())
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let mut child = cmd.spawn().unwrap();
+    use tokio::io::AsyncWriteExt;
+    child.stdin.take().unwrap().write_all(b"gw-key-1\n").await.unwrap();
+    let out = child.wait_with_output().await.unwrap();
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let auth: Value =
+        serde_json::from_str(&std::fs::read_to_string(env.home.path().join("auth.json")).unwrap()).unwrap();
+    assert_eq!(auth["api_keys"]["GATEWAY_API_KEY"], "gw-key-1");
+    assert!(!env.home.path().join("config.json").exists(), "the default provider is not changed");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn update_says_how_a_source_build_is_updated() {
+    let env = Env::new();
+    let out = env.run(&["update", "--dry-run"], None).await;
+    assert!(out.status.success());
+    assert!(text(&out.stdout).contains("source checkout"), "{}", text(&out.stdout));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn headless_errors_go_to_stderr_and_stdout_stays_empty() {
+    let api =
+        fake("/responses", vec![common::error(401, json!({"error": {"message": "Incorrect API key provided."}}))])
+            .await;
+    let env = Env::new();
+    let out = env.run(&["-p", "Hi", "--api-base", &api.base, "--api-key-env", "ROHAND_TEST_KEY"], Some("bad")).await;
+    assert_eq!(out.status.code(), Some(1));
+    assert!(text(&out.stdout).is_empty(), "stdout is for answers only: {:?}", text(&out.stdout));
+    assert!(text(&out.stderr).contains("HTTP 401") && text(&out.stderr).contains("rohand login"));
+    let resume = env.run(&["-p", "Hi", "--resume"], Some("k")).await;
+    assert_eq!(resume.status.code(), Some(2));
+    assert!(text(&resume.stderr).contains("--resume ID"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn settings_that_are_not_json_stop_rohand_and_are_never_written_over() {
+    let env = Env::new();
+    let fresh = env.run(&["mcp"], None).await;
+    assert!(fresh.status.success() && text(&fresh.stdout).contains("No MCP servers"), "{}", text(&fresh.stdout));
+
+    let broken = "{\n  \"model\": \"gpt-6.1-sol\",,\n}\n";
+    let path = env.home.path().join("config.json");
+    std::fs::write(&path, broken).unwrap();
+    for args in [&["-p", "Hi"][..], &["mcp", "add", "x", "--", "true"], &["login", "--key-env", "K"], &["sessions"]] {
+        let out = env.run(args, Some("k")).await;
+        assert_eq!(out.status.code(), Some(2), "{args:?}: {}", text(&out.stderr));
+        let err = text(&out.stderr);
+        assert!(err.contains("is not valid JSON") && err.contains("line 2"), "{args:?}: {err}");
+    }
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), broken);
+
+    std::fs::write(env.project.path().join("ok.luau"), "local x = 1\nreturn x\n").unwrap();
+    let luau = env.run(&["luau", "check", "ok.luau"], None).await;
+    assert!(luau.status.success(), "the Roblox file commands do not read settings: {}", text(&luau.stderr));
+}

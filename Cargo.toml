@@ -1,9 +1,9 @@
 [package]
 name = "rohand"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.89"
-description = "Freehand for Roblox: an agent harness that leaves the decisions to the model, with Roblox Studio, place files and Luau reachable from its one bash tool"
+description = "RoHand: an agent harness for Roblox development that leaves the decisions to the model; Roblox Studio, place files and Luau are reached from its one bash tool"
 repository = "https://github.com/wenhuizhang00/RoHand"
 license = "MIT"
 default-run = "rohand"

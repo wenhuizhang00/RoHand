@@ -277,7 +277,7 @@ pub fn prepare(req: &Request) -> Prepared {
         .map(|t| json!({"name": t["name"], "description": t["description"], "input_schema": t["parameters"]}))
         .collect();
     let mut body = Map::new();
-    body.insert("model".into(), json!(cfg.model));
+    body.insert("model".into(), json!(super::deployment(&cfg.model, cfg.accounts.as_ref())));
     body.insert("max_tokens".into(), json!(max_tokens));
     body.insert("system".into(), json!([{"type": "text", "text": req.prompt, "cache_control": {"type": "ephemeral"}}]));
     body.insert("messages".into(), json!(messages));

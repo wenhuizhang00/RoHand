@@ -262,7 +262,8 @@ pub fn prepare(req: &Request) -> Result<Prepared, CallError> {
         .iter()
         .map(|t| json!({"type": "function", "function": {"name": t["name"], "description": t["description"], "parameters": t["parameters"]}}))
         .collect();
-    let mut body = json!({"model": cfg.model, "messages": messages, "tools": tools, "stream": cfg.stream});
+    let model = super::deployment(&cfg.model, cfg.accounts.as_ref());
+    let mut body = json!({"model": model, "messages": messages, "tools": tools, "stream": cfg.stream});
     if tools.is_empty() {
         body.as_object_mut().map(|m| m.remove("tools"));
     }

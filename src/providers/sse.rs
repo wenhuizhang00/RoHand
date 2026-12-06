@@ -139,6 +139,7 @@ pub async fn post(
             return Err(CallError::Network {
                 message: "the service did not answer in time".into(),
                 refused_local: false,
+                connect: false,
             });
         }
         Ok(Err(e)) => {
@@ -150,7 +151,7 @@ pub async fn post(
             } else {
                 format!("the request failed: {}", error_chain(&e))
             };
-            return Err(CallError::Network { message, refused_local: refused });
+            return Err(CallError::Network { message, refused_local: refused, connect: e.is_connect() });
         }
         Ok(Ok(r)) => r,
     };

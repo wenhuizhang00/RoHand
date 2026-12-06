@@ -73,6 +73,10 @@ pub struct Config {
     pub request_max_retries: u32,
     pub stream_max_retries: u32,
     pub stream_idle_timeout_ms: u64,
+    pub unbounded_connection_retries: bool,
+    pub retry_budget_s: Option<f64>,
+    /// Gateway prefix -> one account behind it (`{"gw-": "team-a"}`), as LiteLLM names deployments.
+    pub accounts: Option<Map<String, Value>>,
     pub studio_port: u16,
     pub progress_updates: bool,
     pub image_max_bytes: usize,
@@ -135,6 +139,9 @@ impl Default for Config {
             request_max_retries: 4,
             stream_max_retries: 5,
             stream_idle_timeout_ms: 300_000,
+            unbounded_connection_retries: true,
+            retry_budget_s: None,
+            accounts: None,
             studio_port: DEFAULT_STUDIO_PORT,
             progress_updates: false,
             image_max_bytes: 4_000_000,
@@ -212,6 +219,11 @@ fn doc() -> Value {
         "request_max_retries": "HTTP request retries (0-100)",
         "stream_max_retries": "stream reconnection retries (0-100)",
         "stream_idle_timeout_ms": "milliseconds without response data before the call is retried",
+        "unbounded_connection_retries": "keep waiting for a lost network (5, 10, 20, 40, then 60 seconds between \
+                                         attempts) until stopped, instead of giving up after the request retries",
+        "retry_budget_s": "optional cap on the seconds spent waiting between retries of one model call; null = none",
+        "accounts": "gateway prefix -> one account behind it, e.g. {\"gw-\": \"team-a\"}: gw-gpt-6-astra is requested \
+                     as gw/gpt-6-astra@team-a (LiteLLM deployment names); null = the gateway picks",
         "studio_port": "port of the local Roblox Studio bridge (`rohand studio`) on 127.0.0.1",
         "progress_updates": "progress instructions in the prompt and bounded silence reminders (interactive \
                              sessions default to true)",

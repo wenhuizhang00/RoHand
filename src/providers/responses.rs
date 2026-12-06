@@ -164,7 +164,7 @@ pub fn prepare(req: &Request) -> Prepared {
         .map(|t| json!({"type": "function", "name": t["name"], "description": t["description"], "parameters": t["parameters"]}))
         .collect();
     let mut body = json!({
-        "model": cfg.model,
+        "model": super::deployment(&cfg.model, cfg.accounts.as_ref()),
         "instructions": req.prompt,
         "input": sendable(req.items, &cfg.workdir),
         "tools": tools,

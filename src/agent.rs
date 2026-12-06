@@ -32,7 +32,7 @@ use crate::{VERSION, auth, pricing, shellenv};
 
 pub const NO_RESULT: &str = "[harness] this tool call has no result: the agent process stopped before it returned";
 pub const INTERRUPTED: &str = "[interrupted by the user before this finished]";
-const RETRY_DELAY_S: f64 = 0.5;
+const RETRY_DELAY_S: f64 = 0.2;
 const IMAGE_TOKENS_EST: u64 = 1500;
 const LOCAL_REFUSED_TRIES: u32 = 3;
 const OUTPUT_READ_CAP: u64 = 4_000_000;
@@ -191,9 +191,15 @@ fn image_input_error(body: &str) -> bool {
         || (b.contains("image data") && (b.contains("invalid") || b.contains("decode")))
 }
 
-fn retry_delay(attempt: u32) -> f64 {
+/// Exponential backoff from 200 ms with ±10% jitter.
+pub fn retry_delay(attempt: u32) -> f64 {
     let jitter = 0.9 + (uuid::Uuid::new_v4().as_bytes()[0] as f64 / 255.0) * 0.2;
-    (RETRY_DELAY_S * 2f64.powi(attempt.min(16) as i32)).min(30.0) * jitter
+    (RETRY_DELAY_S * 2f64.powi(attempt.min(16) as i32)).min(60.0) * jitter
+}
+
+/// Seconds between attempts while no connection can be made: 5, 10, 20, 40, then 60.
+pub fn connection_wait(attempt: u32) -> f64 {
+    (5.0 * 2f64.powi(attempt.min(4) as i32)).min(60.0)
 }
 
 /// (JSON characters without image data, number of images): an image is hundreds of KB of base64 but only a thousand
@@ -636,12 +642,16 @@ impl Agent {
         auth::api_key(&self.cfg.api_key_env())
     }
 
-    async fn backoff(&mut self, wait: f64, reason: &str, attempt: u32) -> Result<(), Cancelled> {
+    /// Wait before another attempt. Ok(false): the optional `retry_budget_s` would be exceeded, so give up instead.
+    async fn backoff(&mut self, wait: f64, reason: &str, attempt: u32) -> Result<bool, Cancelled> {
+        if self.cfg.retry_budget_s.is_some_and(|budget| self.retry_waited + wait > budget) {
+            return Ok(false);
+        }
         self.log(&format!("model call failed ({reason}); retrying in {wait:.1}s (retry {})", attempt + 1));
         self.observe(Event::Retry { reason: reason.into(), wait_s: wait, attempt: attempt + 1 });
         self.sleep(wait).await?;
         self.retry_waited += wait;
-        Ok(())
+        Ok(true)
     }
 
     async fn send_once(&mut self, token: Option<&str>) -> Result<Response, CallError> {
@@ -742,7 +752,7 @@ impl Agent {
     async fn call_model(&mut self) -> Result<Response, Failure> {
         let req_limit = self.cfg.request_max_retries.min(100);
         let stream_limit = self.cfg.stream_max_retries.min(100);
-        let (mut req_tries, mut stream_tries, mut refused) = (0u32, 0u32, 0u32);
+        let (mut req_tries, mut stream_tries, mut conn_tries, mut refused) = (0u32, 0u32, 0u32, 0u32);
         self.retry_waited = 0.0;
         loop {
             self.check_cancel().map_err(|_| Failure::Cancelled)?;
@@ -757,7 +767,7 @@ impl Agent {
                 e.retried_s = waited;
                 Failure::Model(e)
             };
-            let (wait, reason, attempt) = match err {
+            let (wait, reason, attempt, last) = match err {
                 CallError::Status { status, body, retry_after } => {
                     let e = ModelError::new(status, body);
                     let fatal = e.code.as_deref().is_some_and(|c| NON_RETRYABLE_CODES.contains(&c));
@@ -766,7 +776,8 @@ impl Agent {
                         return Err(give_up(e, self.retry_waited));
                     }
                     req_tries += 1;
-                    (retry_after.unwrap_or_else(|| retry_delay(req_tries - 1)), format!("HTTP {status}"), req_tries - 1)
+                    let wait = retry_after.unwrap_or_else(|| retry_delay(req_tries - 1));
+                    (wait, format!("HTTP {status}"), req_tries - 1, e)
                 }
                 CallError::Stream { code, body, retry_after } => {
                     let e = ModelError::new(200, body);
@@ -781,16 +792,18 @@ impl Agent {
                     }
                     stream_tries += 1;
                     let reason = format!("the stream failed ({})", code.unwrap_or_else(|| "error".into()));
-                    (retry_after.unwrap_or_else(|| retry_delay(stream_tries - 1)), reason, stream_tries - 1)
+                    (retry_after.unwrap_or_else(|| retry_delay(stream_tries - 1)), reason, stream_tries - 1, e)
                 }
                 CallError::Interrupted(message) => {
+                    let e = ModelError::new(0, message.clone());
                     if stream_tries >= stream_limit {
-                        return Err(give_up(ModelError::new(0, message), self.retry_waited));
+                        return Err(give_up(e, self.retry_waited));
                     }
                     stream_tries += 1;
-                    (retry_delay(stream_tries - 1), message, stream_tries - 1)
+                    (retry_delay(stream_tries - 1), message, stream_tries - 1, e)
                 }
-                CallError::Network { message, refused_local } => {
+                CallError::Network { message, refused_local, connect } => {
+                    let e = ModelError::new(0, message.clone());
                     if refused_local {
                         refused += 1;
                         if refused >= LOCAL_REFUSED_TRIES {
@@ -798,20 +811,31 @@ impl Agent {
                             let text = format!(
                                 "nothing is listening at {base} (the connection was refused). That address is on this \
                                  machine: start the server there (a gateway such as LiteLLM, or Ollama), or point \
-                                 api_base at the right port"
+                                 api_base at the right port. Not retried for longer, because waiting does not start a \
+                                 server"
                             );
                             return Err(give_up(ModelError::new(0, text), self.retry_waited));
                         }
                     }
-                    if req_tries >= req_limit {
-                        return Err(give_up(ModelError::new(0, message), self.retry_waited));
+                    if req_tries < req_limit {
+                        req_tries += 1;
+                        (retry_delay(req_tries - 1), message, req_tries - 1, e)
+                    } else if connect && !refused_local && self.cfg.unbounded_connection_retries {
+                        // A lost network can come back without a new message from the person: wait until stopped.
+                        conn_tries += 1;
+                        let reason = format!("{message}; waiting for the network");
+                        (connection_wait(conn_tries - 1), reason, conn_tries - 1, e)
+                    } else {
+                        return Err(give_up(e, self.retry_waited));
                     }
-                    req_tries += 1;
-                    (retry_delay(req_tries - 1).max(1.0), message, req_tries - 1)
                 }
                 CallError::Cancelled => return Err(Failure::Cancelled),
             };
-            self.backoff(wait, &reason, attempt).await.map_err(|_| Failure::Cancelled)?;
+            match self.backoff(wait, &reason, attempt).await {
+                Err(Cancelled) => return Err(Failure::Cancelled),
+                Ok(false) => return Err(give_up(last, self.retry_waited)),
+                Ok(true) => {}
+            }
         }
     }
 
@@ -1574,6 +1598,17 @@ fn read_output(path: &Path, cmd: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn backoff_follows_freehands_schedule() {
+        for attempt in 0..4 {
+            let d = retry_delay(attempt);
+            let base = 0.2 * 2f64.powi(attempt as i32);
+            assert!(d >= base * 0.9 - 1e-9 && d <= base * 1.1 + 1e-9, "{attempt}: {d}");
+        }
+        let waits: Vec<f64> = (0..7).map(connection_wait).collect();
+        assert_eq!(waits, vec![5.0, 10.0, 20.0, 40.0, 60.0, 60.0, 60.0]);
+    }
 
     #[test]
     fn invalid_arguments_explain_themselves() {

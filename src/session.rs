@@ -12,7 +12,7 @@ use std::process::Command;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
-use crate::config::{self, ANTHROPIC, Config, RESPONSES};
+use crate::config::{self, ANTHROPIC, CHAT, Config, RESPONSES};
 use crate::{auth, pricing, roblox, util};
 
 pub const PROMPT: &str = include_str!("prompt.md");
@@ -21,7 +21,7 @@ pub const INTERACTIVE_NOTE: &str = "\nThis is an interactive session with a pers
 your turn and is shown to them; their next message continues the session.\n";
 const PROJECT_FILES: [&str; 2] = ["AGENTS.md", "CLAUDE.md"];
 /// Settings a person keeps in `~/.rohand/config.json` for every new session.
-const USER_SETTINGS: [&str; 16] = [
+const USER_SETTINGS: [&str; 18] = [
     "reasoning_effort",
     "auth",
     "bash_timeout_s",
@@ -38,6 +38,8 @@ const USER_SETTINGS: [&str; 16] = [
     "progress_updates",
     "compaction",
     "image_max_bytes",
+    "unbounded_connection_retries",
+    "retry_budget_s",
 ];
 
 pub fn sessions_dir() -> PathBuf {
@@ -49,10 +51,32 @@ pub fn settings_path() -> PathBuf {
 }
 
 pub fn load_settings() -> Map<String, Value> {
-    util::read_json(&settings_path()).and_then(|v| v.as_object().cloned()).unwrap_or_default()
+    read_settings().unwrap_or_default()
+}
+
+/// The person's settings, or why they cannot be read (with the line and column of the mistake). A file that cannot be
+/// read is never replaced by defaults and never written over.
+pub fn read_settings() -> Result<Map<String, Value>, String> {
+    let path = settings_path();
+    let raw = match fs::read_to_string(&path) {
+        Ok(r) => r,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Map::new()),
+        Err(e) => return Err(format!("{} could not be read: {e}", path.display())),
+    };
+    if raw.trim().is_empty() {
+        return Ok(Map::new());
+    }
+    match serde_json::from_str::<Value>(&raw) {
+        Ok(Value::Object(m)) => Ok(m),
+        Ok(_) => Err(format!("{} must hold one JSON object", path.display())),
+        Err(e) => Err(format!("{} is not valid JSON ({e}); fix it, it is not written over", path.display())),
+    }
 }
 
 pub fn save_settings(settings: &Map<String, Value>) -> io::Result<()> {
+    if let Err(problem) = read_settings() {
+        return Err(io::Error::other(problem));
+    }
     fs::create_dir_all(util::home())?;
     util::write_json(&settings_path(), &Value::Object(settings.clone())).map(|_| ())
 }
@@ -65,6 +89,50 @@ pub struct Overrides {
     pub api_base: Option<String>,
     pub api_key_env: Option<String>,
     pub effort: Option<String>,
+}
+
+/// The `gateway` setting: one service that serves GPT through the Responses API and Claude through the Messages API
+/// with one key (such as LiteLLM), e.g. `{"api_base": "http://127.0.0.1:4000/v1", "api_key_env": "..."}`. With it,
+/// the model's name picks the API, for new sessions and for /model.
+pub fn gateway(settings: &Map<String, Value>) -> Option<Value> {
+    settings.get("gateway").filter(|g| g["api_base"].as_str().is_some_and(|b| !b.trim().is_empty())).cloned()
+}
+
+/// Where a model goes through the gateway.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Route {
+    pub provider: &'static str,
+    pub api_base: String,
+    pub api_key_env: Option<String>,
+    pub accounts: Option<Map<String, Value>>,
+}
+
+impl Route {
+    pub fn apply(&self, cfg: &mut Config) {
+        cfg.provider = self.provider.to_string();
+        cfg.api_base = Some(self.api_base.clone());
+        cfg.api_key_env = self.api_key_env.clone();
+        cfg.auth = if self.api_key_env.is_some() { "api_key".into() } else { "none".into() };
+        cfg.accounts = self.accounts.clone();
+    }
+}
+
+/// Claude models (a name containing "claude-") take the Messages API at the base without /v1, or at
+/// `anthropic_api_base`; Gemini models (a name containing "gemini-") Chat Completions at the base, since some gateways
+/// serve them only there; the rest the Responses API. `accounts` goes along: those models are pinned to one account.
+pub fn gateway_route(model: &str, gw: &Value) -> Route {
+    let base = gw["api_base"].as_str().unwrap_or("").trim().trim_end_matches('/').to_string();
+    let api_key_env = gw["api_key_env"].as_str().filter(|k| !k.is_empty()).map(str::to_string);
+    let accounts = gw["accounts"].as_object().cloned();
+    let (provider, api_base) = if model.contains("claude-") {
+        let anthropic = gw["anthropic_api_base"].as_str().filter(|b| !b.is_empty()).map(str::to_string);
+        (ANTHROPIC, anthropic.unwrap_or_else(|| base.strip_suffix("/v1").unwrap_or(&base).to_string()))
+    } else if model.contains("gemini-") {
+        (CHAT, base)
+    } else {
+        (RESPONSES, base)
+    };
+    Route { provider, api_base, api_key_env, accounts }
 }
 
 /// The provider when nothing names one: the first API whose key is there.
@@ -110,6 +178,19 @@ pub fn new_config(cwd: &Path, over: &Overrides) -> Config {
     if let Some(effort) = &over.effort {
         cfg.reasoning_effort = if effort == "default" { None } else { Some(effort.clone()) };
     }
+    // Through a gateway the model's name picks the API, unless the command line names an API or an address itself.
+    if let Some(gw) = gateway(&settings).filter(|_| over.provider.is_none() && over.api_base.is_none()) {
+        cfg.model = over
+            .model
+            .clone()
+            .or_else(|| settings.get("model").and_then(Value::as_str).map(str::to_string))
+            .unwrap_or_else(|| config::default_model(RESPONSES).unwrap_or_default().to_string());
+        gateway_route(&cfg.model, &gw).apply(&mut cfg);
+        if let Some(env) = &over.api_key_env {
+            cfg.api_key_env = Some(env.clone());
+            cfg.auth = "api_key".into();
+        }
+    }
     cfg.workdir = cwd.to_string_lossy().into();
     cfg.studio_port = config::studio_port(settings.get("studio_port").and_then(Value::as_u64).map(|p| p as u16));
     if !settings.contains_key("context_window") {
@@ -134,6 +215,10 @@ pub struct SessionInfo {
     pub updated: f64,
     #[serde(skip)]
     pub cost_usd: f64,
+    #[serde(skip)]
+    pub model_calls: u64,
+    #[serde(skip)]
+    pub input_tokens: u64,
 }
 
 pub fn create(cwd: &Path, interactive: bool, over: &Overrides) -> io::Result<PathBuf> {
@@ -171,6 +256,8 @@ pub fn info(dir: &Path) -> Option<SessionInfo> {
     if let Some(meta) = util::read_json(&meta_path) {
         info.turns = meta["turn"].as_u64().unwrap_or(0);
         info.cost_usd = meta["cost_usd"].as_f64().unwrap_or(0.0);
+        info.model_calls = meta["model_calls"].as_u64().unwrap_or(0);
+        info.input_tokens = meta["input_tokens"].as_u64().unwrap_or(0);
     }
     let stamp = |p: &Path| {
         fs::metadata(p).and_then(|m| m.modified()).ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
@@ -268,7 +355,7 @@ pub fn find(prefix: &str) -> Option<PathBuf> {
 
 // ---- trust ------------------------------------------------------------------------------------------------------ //
 
-fn project_key(cwd: &Path) -> String {
+pub fn project_key(cwd: &Path) -> String {
     let dir = cwd.canonicalize().unwrap_or_else(|_| cwd.to_path_buf());
     util::git_root(&dir).unwrap_or(dir).to_string_lossy().into()
 }
@@ -453,6 +540,27 @@ pub fn context_block(cwd: &Path, trusted: bool, rohand: &str, studio_port: u16) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_models_name_picks_the_api_through_a_gateway() {
+        let gw =
+            json!({"api_base": "http://127.0.0.1:4000/v1/", "api_key_env": "GW_KEY", "accounts": {"gw-": "team-a"}});
+        let claude = gateway_route("gw-claude-opus-5-5", &gw);
+        assert_eq!((claude.provider, claude.api_base.as_str()), (ANTHROPIC, "http://127.0.0.1:4000"));
+        let gemini = gateway_route("gw-gemini-4-neon", &gw);
+        assert_eq!((gemini.provider, gemini.api_base.as_str()), (CHAT, "http://127.0.0.1:4000/v1"));
+        let gpt = gateway_route("gw-gpt-6-astra", &gw);
+        assert_eq!((gpt.provider, gpt.api_key_env.as_deref()), (RESPONSES, Some("GW_KEY")));
+        let own =
+            gateway_route("claude-opus-5-5", &json!({"api_base": "http://h/v1", "anthropic_api_base": "http://a"}));
+        assert_eq!(own.api_base, "http://a");
+        let mut cfg = Config::default();
+        claude.apply(&mut cfg);
+        assert_eq!((cfg.provider.as_str(), cfg.auth.as_str()), (ANTHROPIC, "api_key"));
+        assert_eq!(crate::providers::deployment("gw-gpt-6-astra", cfg.accounts.as_ref()), "gw/gpt-6-astra@team-a");
+        assert_eq!(crate::providers::deployment("gpt-6-astra", cfg.accounts.as_ref()), "gpt-6-astra");
+        assert!(gateway(&json!({"gateway": {"api_base": ""}}).as_object().unwrap().clone()).is_none());
+    }
 
     #[test]
     fn reads_skill_front_matter() {

@@ -300,7 +300,7 @@ Commands:
   /copy                     copy the model's last reply
   /export [PATH]            save the session as a web page (or Markdown, for a .md path)
   /new, /fork, /rename NAME start a fresh session, go on in a copy of this one, or name it
-  /sessions                 sessions in this folder
+  /resume, /sessions        pick a session of this folder to go on with; list them
   /init, /review, /NAME     message commands: write an AGENTS.md, review your changes, or your own and skills
   /help, /quit
   !COMMAND                  run a command yourself and share its output with the model (!!COMMAND: do not share)
@@ -374,21 +374,19 @@ fn copy_to_clipboard(text: &str) -> Result<(), String> {
     Err("no clipboard program found (pbcopy, wl-copy, xclip or xsel)".into())
 }
 
+/// The first time in a folder: whether the person trusts what is in it (its AGENTS.md, project skills and commands).
 fn ask_trust(cwd: &Path, style: Style, editor: &mut DefaultEditor) -> bool {
     if let Some(t) = session::trust(cwd) {
         return t;
     }
-    if session::project_files(cwd).is_empty() {
-        return false;
-    }
+    println!("{}", style.bold("Do you trust the files in this folder?"));
+    println!("{}", style.dim(&format!(" {}", session::project_key(cwd))));
     println!(
         "{}",
-        style.yellow(&format!(
-            "This folder has instructions for agents (AGENTS.md or CLAUDE.md). Trust {}? Trusted folders' instructions \
-             and skills go into the model's first message. RoHand has no sandbox either way: commands run as you.",
-            cwd.display()
-        ))
+        style.dim(" Either way, commands run with your permissions: RoHand has no sandbox. Use a container for code you do not trust.")
     );
+    println!("  y  Yes, I trust this folder   {}", style.dim("its AGENTS.md and project skills are loaded"));
+    println!("  n  No                         {}", style.dim("its AGENTS.md and project skills are left out"));
     let answer = editor.readline("Trust this folder? [y/N] ").unwrap_or_default();
     let yes = matches!(answer.trim().to_lowercase().as_str(), "y" | "yes");
     let _ = session::set_trust(cwd, yes);
@@ -426,6 +424,28 @@ fn last_reply(dir: &Path) -> Option<String> {
         crate::export::Entry::Assistant(t) => Some(t),
         _ => None,
     })
+}
+
+/// A numbered list of sessions to pick from; None when the person picks none.
+pub fn pick_session(found: &[session::SessionInfo], editor: &mut DefaultEditor, style: Style) -> Option<PathBuf> {
+    if found.is_empty() {
+        println!("{}", style.dim("No sessions in this folder yet."));
+        return None;
+    }
+    for (i, s) in found.iter().enumerate() {
+        let when = chrono::DateTime::from_timestamp(s.updated as i64, 0)
+            .map(|t| t.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M").to_string())
+            .unwrap_or_default();
+        println!(
+            "  {:>2}  {when}  {:>3} turns  {}",
+            i + 1,
+            s.turns,
+            util::clip(s.title.as_deref().unwrap_or("(untitled)"), 70)
+        );
+    }
+    let answer = editor.readline("Resume which? (number, Enter for none) ").unwrap_or_default();
+    let n: usize = answer.trim().parse().ok()?;
+    found.get(n.checked_sub(1)?).map(|s| s.path.clone())
 }
 
 struct Repl {
@@ -708,7 +728,17 @@ impl Repl {
                         }
                         None => None,
                     };
-                    a.switch_model(model, provider);
+                    match (provider, session::gateway(&self.settings)) {
+                        // Through a gateway the name picks the API; the transcript is converted when it changes.
+                        (None, Some(gw)) => {
+                            let route = session::gateway_route(model, &gw);
+                            let target = Provider::from_name(route.provider).ok();
+                            a.switch_model(model, target);
+                            route.apply(&mut a.cfg);
+                            a.save_config();
+                        }
+                        (provider, _) => a.switch_model(model, provider),
+                    }
                     println!("{}", style.dim(&format!("Model: {} ({})", a.cfg.model, a.cfg.provider)));
                 }
                 (None, Some(model)) => {
@@ -882,6 +912,20 @@ impl Repl {
                 (None, _) => self.say(&style.dim("No session yet.")),
                 (_, true) => self.say(&style.dim("/rename NAME")),
             },
+            "/resume" => {
+                let here = self.cwd.to_string_lossy().to_string();
+                let found: Vec<session::SessionInfo> =
+                    session::all_sessions().into_iter().filter(|s| s.cwd == here).take(15).collect();
+                match pick_session(&found, editor, style) {
+                    Some(dir) => match self.open(&dir) {
+                        Ok(()) => self.say(
+                            &style.dim(&format!("Resumed {}.", dir.file_name().unwrap_or_default().to_string_lossy())),
+                        ),
+                        Err(e) => self.say(&style.red(&e)),
+                    },
+                    None => self.say(&style.dim("Kept the current session.")),
+                }
+            }
             "/sessions" => {
                 let cwd = self.cwd.to_string_lossy().to_string();
                 for s in session::all_sessions().into_iter().filter(|s| s.cwd == cwd).take(15) {
@@ -934,7 +978,7 @@ impl Interactive {
             pending_context: Vec::new(),
             port: preview.studio_port,
         };
-        println!("{} {}", style.bold("RoHand"), style.dim(&format!("{VERSION} · Freehand for Roblox")));
+        println!("{} {}", style.bold("RoHand"), style.dim(VERSION));
         println!("{}", style.dim(&format!("{} · {} · {}", preview.model, preview.provider, self.cwd.display())));
         println!("{}", studio_line(preview.studio_port, style));
         if let Some(dir) = &self.resume {

@@ -436,3 +436,26 @@ async fn compaction_that_fails_keeps_the_original_context() {
 fn rohand_texts(items: &[Value]) -> String {
     Value::Array(items.to_vec()).to_string()
 }
+
+#[tokio::test]
+async fn a_retry_budget_stops_waiting_for_a_failing_service() {
+    let fake = fake(
+        "/responses",
+        vec![
+            error(500, json!({"error": {"message": "down"}})),
+            error(500, json!({"error": {"message": "down"}})),
+            responses_reply("too late"),
+        ],
+    )
+    .await;
+    let root = tempfile::tempdir().unwrap();
+    let dir = session_dir(root.path(), "openai-responses", &fake.base, "gpt-6.1-sol", "Task.");
+    let mut cfg: Value = serde_json::from_str(&std::fs::read_to_string(dir.join("config.json")).unwrap()).unwrap();
+    cfg["retry_budget_s"] = json!(0.05);
+    std::fs::write(dir.join("config.json"), cfg.to_string()).unwrap();
+    let mut agent = Agent::open(&dir).unwrap();
+    let (status, summary) = agent.run().await.unwrap();
+    assert_eq!(status, "error");
+    assert!(summary.contains("HTTP 500"), "{summary}");
+    assert_eq!(fake.bodies().len(), 1, "the first wait would pass the budget, so there is no second attempt");
+}

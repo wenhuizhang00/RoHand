@@ -1,4 +1,4 @@
-//! RoHand: Freehand's harness for Roblox development, in Rust.
+//! RoHand: an agent harness for Roblox development, in Rust, built on Freehand's design.
 //!
 //! The model gets a short descriptive prompt, one `bash` tool, a transcript file it edits itself, and a meter after
 //! every turn. Roblox is reached from that one tool: `rohand studio` (Luau in a live Studio), `rohand rbx` (place and

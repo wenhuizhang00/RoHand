@@ -87,10 +87,11 @@ pub enum CallError {
     },
     /// The reply ended before it was complete (a cut connection, an idle stream, an unfinished body).
     Interrupted(String),
-    /// No answer at all: the connection, not the service.
+    /// No answer at all: the connection, not the service. `connect`: no connection could be made (a lost network).
     Network {
         message: String,
         refused_local: bool,
+        connect: bool,
     },
     Cancelled,
 }
@@ -274,6 +275,20 @@ impl Provider {
             Provider::Chat => chat::read(body, cancel, on_event).await,
         }
     }
+}
+
+/// The name a request carries for *model*. *accounts* maps a gateway prefix to one account behind it, as LiteLLM
+/// names that deployment: `{"gw-": "team-a"}` sends gw-gpt-6-astra as gw/gpt-6-astra@team-a. Everything else (display,
+/// price, context window) keeps the configured name; a model under no listed prefix goes as it is.
+pub fn deployment(model: &str, accounts: Option<&serde_json::Map<String, Value>>) -> String {
+    for (prefix, account) in accounts.into_iter().flatten() {
+        let Some(account) = account.as_str() else { continue };
+        if !prefix.is_empty() && !account.is_empty() && model.len() > prefix.len() && model.starts_with(prefix.as_str())
+        {
+            return format!("{}/{}@{account}", prefix.trim_end_matches('-'), &model[prefix.len()..]);
+        }
+    }
+    model.to_string()
 }
 
 /// The bash tool, in neutral form. Its description names the account commands run as.
