@@ -210,7 +210,7 @@ pub fn prepare(items: &[Value], keep_tokens: u64) -> Option<Plan> {
             break;
         }
     }
-    let cut = *valid.iter().filter(|&&i| start < i && i <= target).next_back()?;
+    let cut = *valid.iter().rfind(|&&i| start < i && i <= target)?;
     let turn_start = (start..=cut).filter(|&i| user_start(&items[i])).max().unwrap_or(start);
     let split = !user_start(&items[cut]) && turn_start < cut;
     Some(Plan {

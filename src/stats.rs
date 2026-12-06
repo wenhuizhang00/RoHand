@@ -208,7 +208,7 @@ pub fn report(by: &BTreeMap<String, Totals>, by_model: bool) -> Vec<String> {
     let mut rows =
         vec![format!("{:width$}  sessions   calls     input  cached    output  est. cost at list prices", "")];
     let mut sorted: Vec<(&String, &Totals)> = groups.iter().collect();
-    sorted.sort_by(|a, b| b.1.input.cmp(&a.1.input));
+    sorted.sort_by_key(|a| std::cmp::Reverse(a.1.input));
     for (name, g) in sorted {
         let cached = if g.input > 0 { format!("{:.0}%", 100.0 * g.cached as f64 / g.input as f64) } else { "-".into() };
         let cost = format!("${:.2}{}", g.cost, if g.unpriced > 0 { " + unpriced" } else { "" });
