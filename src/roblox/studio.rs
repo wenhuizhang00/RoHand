@@ -706,6 +706,12 @@ mod tests {
     }
 
     #[test]
+    fn the_built_plugin_is_valid_luau() {
+        let errors = crate::roblox::luau::check_source(&plugin_source(44877));
+        assert!(errors.is_empty(), "the plugin does not parse: {errors:?}");
+    }
+
+    #[test]
     fn dechunks_bodies() {
         assert_eq!(dechunk("5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n"), "hello world");
     }

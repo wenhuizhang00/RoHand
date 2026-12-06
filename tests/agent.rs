@@ -318,3 +318,121 @@ async fn switching_apis_converts_the_transcript() {
     assert!(!tool_use["id"].as_str().unwrap().contains('|'), "tool ids are made valid for Anthropic");
     assert!(texts(&Value::Array(messages)).contains("was converted to the Anthropic Messages API format"));
 }
+
+// ---- hooks, progress, compaction ---------------------------------------------------------------------------------- //
+
+#[tokio::test]
+async fn a_pre_bash_hook_refuses_and_a_post_bash_hook_sees_what_ran() {
+    let fake = fake(
+        "/responses",
+        vec![
+            responses_call("call_1", "rm -rf build", None),
+            responses_call("call_2", "echo fine", None),
+            responses_reply("ok"),
+        ],
+    )
+    .await;
+    let root = tempfile::tempdir().unwrap();
+    let dir = session_dir(root.path(), "openai-responses", &fake.base, "gpt-6.1-sol", "Clean up.");
+    let mut agent = Agent::open(&dir).unwrap();
+    agent.pre_bash_hook =
+        Some(std::sync::Arc::new(|cmd: &str| cmd.contains("rm -rf").then(|| "no recursive deletes".to_string())));
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<(String, i32)>::new()));
+    let log = seen.clone();
+    agent.post_bash_hook = Some(std::sync::Arc::new(move |cmd: &str, code: i32, _dur: f64| {
+        log.lock().unwrap().push((cmd.to_string(), code))
+    }));
+    let (status, _) = agent.run().await.unwrap();
+    assert_eq!(status, "done");
+    let second = fake.bodies()[1]["input"].as_array().unwrap().clone();
+    let refused = second.iter().find(|i| i["type"] == "function_call_output").unwrap();
+    assert_eq!(refused["output"], "bash: blocked by hook: no recursive deletes");
+    assert_eq!(*seen.lock().unwrap(), vec![("echo fine".to_string(), 0)], "only the command that ran is reported");
+}
+
+#[tokio::test]
+async fn progress_updates_add_their_section_to_the_prompt() {
+    let fake = fake("/responses", vec![responses_reply("hi")]).await;
+    let root = tempfile::tempdir().unwrap();
+    let dir = session_dir(root.path(), "openai-responses", &fake.base, "gpt-6.1-sol", "Hi.");
+    let mut cfg: Value = serde_json::from_str(&std::fs::read_to_string(dir.join("config.json")).unwrap()).unwrap();
+    cfg["progress_updates"] = json!(true);
+    std::fs::write(dir.join("config.json"), cfg.to_string()).unwrap();
+    let mut agent = Agent::open(&dir).unwrap();
+    agent.run().await.unwrap();
+    let instructions = fake.bodies()[0]["instructions"].as_str().unwrap().to_string();
+    assert!(instructions.contains("## Progress updates"));
+    assert_eq!(instructions.matches("## Progress updates").count(), 1);
+}
+
+#[tokio::test]
+async fn compaction_summarizes_older_context_and_keeps_the_recent_items() {
+    let summary = sse(&[
+        json!({"type": "response.output_item.done", "output_index": 0, "item": {
+            "type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "The person wants the spawner fixed."}]}}),
+        json!({"type": "response.completed", "response": {"status": "completed",
+            "usage": {"input_tokens": 500, "input_tokens_details": {"cached_tokens": 0}, "output_tokens": 20}}}),
+    ]);
+    let fake =
+        fake("/responses", vec![responses_call("call_1", "echo looked", None), summary, responses_reply("Fixed.")])
+            .await;
+    let root = tempfile::tempdir().unwrap();
+    let task = format!("Fix the spawner. {}", "Background detail. ".repeat(150));
+    let dir = session_dir(root.path(), "openai-responses", &fake.base, "gpt-6.1-sol", &task);
+    let mut cfg: Value = serde_json::from_str(&std::fs::read_to_string(dir.join("config.json")).unwrap()).unwrap();
+    cfg["compaction"] = json!({"enabled": true, "threshold_tokens": 50, "keep_recent_tokens": 10});
+    std::fs::write(dir.join("config.json"), cfg.to_string()).unwrap();
+    let mut agent = Agent::open(&dir).unwrap();
+    let (status, reply) = agent.run().await.unwrap();
+    assert_eq!((status.as_str(), reply.as_str()), ("done", "Fixed."));
+    let bodies = fake.bodies();
+    assert_eq!(bodies.len(), 3);
+    let ask = &bodies[1];
+    assert!(ask.get("tools").is_none(), "the summary request has no tools");
+    assert!(ask["instructions"].as_str().unwrap().contains("context summarization assistant"));
+    let prompt = ask["input"][0]["content"][0]["text"].as_str().unwrap();
+    assert!(prompt.contains("<conversation>") && prompt.contains("Original Request"), "{prompt}");
+    let after = bodies[2]["input"].as_array().unwrap();
+    let first = after[0]["content"][0]["text"].as_str().unwrap();
+    assert!(first.starts_with("The conversation history before this point was compacted"), "{first}");
+    assert!(first.contains("The person wants the spawner fixed."));
+    assert!(after.iter().any(|i| i["type"] == "function_call"), "recent items are kept as they were");
+    assert!(!rohand_texts(after).contains("Background detail. Background detail."), "the old task text is gone");
+    let journal = std::fs::read_to_string(dir.join("log/journal.jsonl")).unwrap();
+    assert!(journal.contains("\"kind\":\"compaction\""));
+    let archived = std::fs::read_dir(dir.join("log/outputs"))
+        .unwrap()
+        .flatten()
+        .any(|e| e.file_name().to_string_lossy().starts_with("compaction-"));
+    assert!(archived, "the original context is archived");
+}
+
+#[tokio::test]
+async fn compaction_that_fails_keeps_the_original_context() {
+    let fake = fake(
+        "/responses",
+        vec![
+            responses_call("call_1", "echo looked", None),
+            error(400, json!({"error": {"message": "summaries are not allowed here"}})),
+            responses_reply("Done anyway."),
+        ],
+    )
+    .await;
+    let root = tempfile::tempdir().unwrap();
+    let task = format!("Task. {}", "Detail. ".repeat(300));
+    let dir = session_dir(root.path(), "openai-responses", &fake.base, "gpt-6.1-sol", &task);
+    let mut cfg: Value = serde_json::from_str(&std::fs::read_to_string(dir.join("config.json")).unwrap()).unwrap();
+    cfg["compaction"] = json!({"enabled": true, "threshold_tokens": 50, "keep_recent_tokens": 10});
+    std::fs::write(dir.join("config.json"), cfg.to_string()).unwrap();
+    let mut agent = Agent::open(&dir).unwrap();
+    let (status, _) = agent.run().await.unwrap();
+    assert_eq!(status, "done");
+    let last = fake.bodies().last().unwrap()["input"].as_array().unwrap().clone();
+    assert!(rohand_texts(&last).contains("Detail. Detail."), "the original task is still there");
+    let journal = std::fs::read_to_string(dir.join("log/journal.jsonl")).unwrap();
+    assert!(journal.contains("compaction_failed"));
+}
+
+fn rohand_texts(items: &[Value]) -> String {
+    Value::Array(items.to_vec()).to_string()
+}

@@ -263,6 +263,9 @@ pub fn prepare(req: &Request) -> Result<Prepared, CallError> {
         .map(|t| json!({"type": "function", "function": {"name": t["name"], "description": t["description"], "parameters": t["parameters"]}}))
         .collect();
     let mut body = json!({"model": cfg.model, "messages": messages, "tools": tools, "stream": cfg.stream});
+    if tools.is_empty() {
+        body.as_object_mut().map(|m| m.remove("tools"));
+    }
     if cfg.stream {
         body["stream_options"] = json!({"include_usage": true});
     }

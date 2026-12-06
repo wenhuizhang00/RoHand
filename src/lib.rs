@@ -7,14 +7,24 @@
 pub mod agent;
 pub mod auth;
 pub mod cli;
+pub mod commands;
+pub mod compaction;
 pub mod config;
+pub mod export;
+pub mod hooks;
+pub mod inputs;
+pub mod mcp;
 pub mod pricing;
+pub mod progress;
 pub mod providers;
 pub mod roblox;
 pub mod session;
 pub mod shellenv;
+pub mod snapshots;
+pub mod stats;
 pub mod trace;
 pub mod ui;
+pub mod usercommands;
 pub mod util;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

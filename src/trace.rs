@@ -181,9 +181,97 @@ impl Trace {
     }
 }
 
+/// Rebuilds what a session's model calls sent and received, and what its context edits did, from its trace.
+pub struct Reader {
+    blobs: std::collections::HashMap<String, Value>,
+    /// Request records by number, each with its full item list (`"list"`: hashes) filled in.
+    pub requests: std::collections::BTreeMap<u64, Value>,
+    pub responses: std::collections::HashMap<u64, Vec<Value>>,
+    pub edits: Vec<Value>,
+}
+
+impl Reader {
+    pub fn open(dir: &Path) -> Reader {
+        let read = |name: &str| -> Vec<Value> {
+            fs::File::open(dir.join(name))
+                .map(|f| {
+                    BufReader::new(f)
+                        .lines()
+                        .map_while(Result::ok)
+                        .filter_map(|l| serde_json::from_str(&l).ok())
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        let blobs = read("blobs.jsonl")
+            .into_iter()
+            .filter_map(|b| Some((b["h"].as_str()?.to_string(), b["v"].clone())))
+            .collect();
+        let mut r = Reader { blobs, requests: Default::default(), responses: Default::default(), edits: Vec::new() };
+        let mut last: Vec<Value> = Vec::new();
+        for mut rec in read("requests.jsonl") {
+            match rec["kind"].as_str() {
+                Some("request") => {
+                    let keep = rec["keep"].as_u64().unwrap_or(0) as usize;
+                    last.truncate(keep);
+                    last.extend(rec["add"].as_array().cloned().unwrap_or_default());
+                    rec["list"] = Value::Array(last.clone());
+                    if let Some(n) = rec["n"].as_u64() {
+                        r.requests.insert(n, rec);
+                    }
+                }
+                Some("response") => {
+                    if let Some(n) = rec["n"].as_u64() {
+                        r.responses.entry(n).or_default().push(rec);
+                    }
+                }
+                Some("edit") => r.edits.push(rec),
+                _ => {}
+            }
+        }
+        r
+    }
+
+    /// Request *n* exactly as it was sent.
+    pub fn body(&self, n: u64) -> Option<Value> {
+        let rec = self.requests.get(&n)?;
+        let mut frame = self.blobs.get(rec["frame"].as_str()?)?.clone();
+        let items: Vec<Value> =
+            rec["list"].as_array()?.iter().filter_map(|h| self.blobs.get(h.as_str()?).cloned()).collect();
+        let points: Vec<usize> = rec["cache_points"]
+            .as_array()
+            .map(|a| a.iter().filter_map(|p| p.as_u64().map(|x| x as usize)).collect())
+            .unwrap_or_default();
+        frame[rec["key"].as_str()?] = Value::Array(mark_cache_points(&items, &points));
+        Some(frame)
+    }
+
+    /// Whether request *n* rebuilds to exactly the bytes that were sent.
+    pub fn check(&self, n: u64) -> bool {
+        let Some(body) = self.body(n) else { return false };
+        Some(sha_hex(compact(&body).as_bytes()).as_str()) == self.requests.get(&n).and_then(|r| r["sha"].as_str())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn requests_rebuild_exactly_as_sent() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut t = Trace::new(dir.path().to_path_buf());
+        let a = json!({"model": "m", "messages": [{"role": "user", "content": [{"type": "text", "text": "hi"}]}], "stream": true});
+        t.request(&a, "messages", 1, &[0]);
+        let b = json!({"model": "m", "messages": [{"role": "user", "content": [{"type": "text", "text": "hi"}]}, {"role": "assistant", "content": "yo"}], "stream": true});
+        t.request(&b, "messages", 2, &[]);
+        t.edit(2, "mid-turn", &[json!(1)], &[json!(2)]);
+        let r = Reader::open(dir.path());
+        assert!(r.check(1) && r.check(2));
+        assert_eq!(r.body(2).unwrap(), b);
+        assert_eq!(r.body(1).unwrap()["messages"][0]["content"][0]["cache_control"]["type"], "ephemeral");
+        assert_eq!(r.edits.len(), 1);
+    }
 
     #[test]
     fn trace_dir_is_outside_the_session() {

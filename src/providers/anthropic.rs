@@ -281,7 +281,9 @@ pub fn prepare(req: &Request) -> Prepared {
     body.insert("max_tokens".into(), json!(max_tokens));
     body.insert("system".into(), json!([{"type": "text", "text": req.prompt, "cache_control": {"type": "ephemeral"}}]));
     body.insert("messages".into(), json!(messages));
-    body.insert("tools".into(), json!(tools));
+    if !tools.is_empty() {
+        body.insert("tools".into(), json!(tools));
+    }
     body.insert("stream".into(), json!(cfg.stream));
     let effort = cfg.effort();
     if !old && matches!(effort.as_str(), "none" | "off") {
@@ -294,7 +296,7 @@ pub fn prepare(req: &Request) -> Prepared {
         body.insert("thinking".into(), thinking);
         body.insert("output_config".into(), json!({"effort": effort}));
     }
-    if !cfg.parallel_tool_calls {
+    if !cfg.parallel_tool_calls && !req.tools.is_empty() {
         body.insert("tool_choice".into(), json!({"type": "auto", "disable_parallel_tool_use": true}));
     }
     let body = Value::Object(body);

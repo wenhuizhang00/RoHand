@@ -74,8 +74,35 @@ pub struct Config {
     pub stream_max_retries: u32,
     pub stream_idle_timeout_ms: u64,
     pub studio_port: u16,
+    pub progress_updates: bool,
+    pub image_max_bytes: usize,
+    pub compaction: Option<CompactionCfg>,
     #[serde(rename = "_doc", skip_serializing_if = "Option::is_none")]
     pub doc: Option<Value>,
+}
+
+/// Opt-in rolling summaries; off unless `enabled`. By default the model manages its own context.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct CompactionCfg {
+    pub enabled: bool,
+    pub threshold_tokens: Option<u64>,
+    pub reserve_tokens: u64,
+    pub keep_recent_tokens: u64,
+    /// `"provider/model"` -> token budgets for that model only.
+    pub model_overrides: Map<String, Value>,
+}
+
+impl Default for CompactionCfg {
+    fn default() -> Self {
+        CompactionCfg {
+            enabled: false,
+            threshold_tokens: None,
+            reserve_tokens: 16384,
+            keep_recent_tokens: 20000,
+            model_overrides: Map::new(),
+        }
+    }
 }
 
 impl Default for Config {
@@ -109,6 +136,9 @@ impl Default for Config {
             stream_max_retries: 5,
             stream_idle_timeout_ms: 300_000,
             studio_port: DEFAULT_STUDIO_PORT,
+            progress_updates: false,
+            image_max_bytes: 4_000_000,
+            compaction: None,
             doc: None,
         }
     }
@@ -183,6 +213,12 @@ fn doc() -> Value {
         "stream_max_retries": "stream reconnection retries (0-100)",
         "stream_idle_timeout_ms": "milliseconds without response data before the call is retried",
         "studio_port": "port of the local Roblox Studio bridge (`rohand studio`) on 127.0.0.1",
+        "progress_updates": "progress instructions in the prompt and bounded silence reminders (interactive \
+                             sessions default to true)",
+        "image_max_bytes": "largest image file attached from the person's message",
+        "compaction": "optional automatic summaries of older context: {\"enabled\": true, \"threshold_tokens\", \
+                       \"reserve_tokens\", \"keep_recent_tokens\", \"model_overrides\"}; null = off, the model \
+                       manages its own context",
     })
 }
 

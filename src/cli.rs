@@ -9,7 +9,8 @@ use clap::{Parser, Subcommand};
 use serde_json::{Value, json};
 
 use crate::agent::{Agent, Cancelled};
-use crate::config::{ANTHROPIC, CHAT, RESPONSES};
+use crate::commands;
+use crate::config::CHAT;
 use crate::roblox::{luau, rbx, studio};
 use crate::session::{self, Overrides};
 use crate::ui::{self, Mode, Style};
@@ -39,19 +40,19 @@ struct Cli {
     #[arg(long)]
     json: bool,
     /// Model name sent to the API
-    #[arg(short, long)]
+    #[arg(short, long, global = true)]
     model: Option<String>,
     /// openai-responses | anthropic | openai-chat
-    #[arg(long)]
+    #[arg(long, global = true)]
     provider: Option<String>,
     /// API base URL (a gateway, or any OpenAI-compatible server with --provider openai-chat)
-    #[arg(long)]
+    #[arg(long, global = true)]
     api_base: Option<String>,
     /// Environment variable that holds the API key
-    #[arg(long)]
+    #[arg(long, global = true)]
     api_key_env: Option<String>,
     /// Reasoning effort: none, low, medium, high, xhigh, max (as the model supports), or default
-    #[arg(long)]
+    #[arg(long, global = true)]
     effort: Option<String>,
     /// Work in DIR instead of the current directory
     #[arg(short = 'C', long = "cd", value_name = "DIR")]
@@ -59,6 +60,9 @@ struct Cli {
     /// Show the model's reasoning summaries as they stream
     #[arg(long)]
     show_reasoning: bool,
+    /// With -c or --resume: go on in a copy of the session; it stays as it was
+    #[arg(long)]
+    fork: bool,
     #[command(subcommand)]
     command: Option<Command>,
 }
@@ -67,17 +71,13 @@ struct Cli {
 enum Command {
     /// Save an API key (it is asked for, never passed as an argument)
     Login {
-        /// openai | anthropic | chat (an OpenAI-compatible server or gateway)
+        /// openai, anthropic, openrouter, gemini, deepseek, kimi, qwen, zai, minimax, xai, groq, mistral, or chat (any
+        /// OpenAI-compatible server or gateway, with --api-base)
         service: Option<String>,
-        /// The variable name the key is saved under (default: the service's usual one)
+        /// The variable name the key is saved under (default: the service's usual one). With chat, --api-base names
+        /// the server and --model its default model.
         #[arg(long)]
         key_env: Option<String>,
-        /// For chat: the server's base URL, e.g. https://openrouter.ai/api/v1
-        #[arg(long)]
-        api_base: Option<String>,
-        /// For chat: the model to use by default
-        #[arg(long)]
-        model: Option<String>,
         /// Make this service the default for new sessions
         #[arg(long)]
         default: bool,
@@ -91,10 +91,73 @@ enum Command {
     Status,
     /// Offline checks of the setup: credentials, tools, the Studio plugin and bridge
     Doctor,
-    /// List sessions (this directory's; --all for every one)
+    /// List, export or delete sessions
     Sessions {
+        /// list | export | rm
+        #[arg(default_value = "list")]
+        action: String,
+        /// Session ID (a unique prefix is enough)
+        id: Option<String>,
+        /// List sessions from every directory
         #[arg(long)]
         all: bool,
+        #[arg(long, default_value_t = 30)]
+        limit: usize,
+        /// export: write to FILE instead of stdout (.html for a web page)
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+        /// export: a self-contained web page instead of Markdown
+        #[arg(long)]
+        html: bool,
+        /// rm: do not ask
+        #[arg(short, long)]
+        yes: bool,
+    },
+    /// What each model call of a session was sent and got back
+    Trace {
+        /// Session ID (a unique prefix; default: the latest session here)
+        id: Option<String>,
+        /// Print request N exactly as it was sent (JSON)
+        #[arg(long)]
+        request: Option<u64>,
+        /// Rebuild every request and check it against its recorded hash
+        #[arg(long)]
+        verify: bool,
+        /// --request: write to FILE instead of stdout
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+    },
+    /// The models the service lists (the provider of new sessions, or a service preset)
+    Models {
+        /// A service preset, e.g. openrouter or gemini
+        service: Option<String>,
+    },
+    /// Live check of a provider: the model list, then a tiny agent run (sends a few small requests)
+    Check {
+        /// A service preset, e.g. openrouter or gemini
+        service: Option<String>,
+    },
+    /// The skills a session here is told about
+    Skills,
+    /// MCP servers: list, add, remove; `tools` and `call` reach one from a command
+    #[command(subcommand)]
+    Mcp(McpCommand),
+    /// Token use over the last days: RoHand, and Codex and Claude Code from their local logs
+    Stats {
+        #[arg(long, default_value_t = 7.0)]
+        days: f64,
+        /// One row per tool and model
+        #[arg(long)]
+        by_model: bool,
+    },
+    /// Reclaim disk space under ~/.rohand (orphaned traces, old outputs, snapshots of folders that are gone)
+    Gc {
+        /// Keep what was used within this many days
+        #[arg(long, default_value_t = 30.0)]
+        days: f64,
+        /// Show what would be removed without removing anything
+        #[arg(long)]
+        dry_run: bool,
     },
     /// Trust this folder: its AGENTS.md and skills go into the model's first message
     Trust {
@@ -111,6 +174,50 @@ enum Command {
     /// Luau source files
     #[command(subcommand)]
     Luau(LuauCommand),
+}
+
+#[derive(Subcommand)]
+enum McpCommand {
+    /// The servers in ~/.rohand/config.json
+    List,
+    /// Add a server: `add NAME -- COMMAND [ARGS...]` or `add NAME --url URL`
+    Add {
+        name: String,
+        /// A server reached over HTTP
+        #[arg(long)]
+        url: Option<String>,
+        /// NAME=VALUE header for an HTTP server; ${VAR} is read from the environment at each call
+        #[arg(long = "header")]
+        headers: Vec<String>,
+        /// NAME=VALUE environment variable for a command; ${VAR} is read from the environment at each call
+        #[arg(long = "env")]
+        env: Vec<String>,
+        /// After `--`: the command that starts the server
+        #[arg(last = true)]
+        argv: Vec<String>,
+    },
+    /// Remove a server
+    Remove { name: String },
+    /// A server's tools; with a tool's name, its description and input schema
+    Tools {
+        server: String,
+        tool: Option<String>,
+        /// Every tool with its schema, as JSON
+        #[arg(long)]
+        json: bool,
+        /// Seconds to wait for the server
+        #[arg(long, default_value_t = 120.0)]
+        timeout: f64,
+    },
+    /// Call a tool: `call SERVER TOOL '{"arg": "value"}'` ("-" reads the arguments from stdin)
+    Call {
+        server: String,
+        tool: String,
+        #[arg(default_value = "{}")]
+        arguments: String,
+        #[arg(long, default_value_t = 120.0)]
+        timeout: f64,
+    },
 }
 
 #[derive(Subcommand)]
@@ -239,14 +346,42 @@ pub fn main() -> i32 {
         },
         None => std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
     };
+    let over = Overrides {
+        model: cli.model.clone(),
+        provider: cli.provider.clone(),
+        api_base: cli.api_base.clone(),
+        api_key_env: cli.api_key_env.clone(),
+        effort: cli.effort.clone(),
+    };
     match cli.command {
-        Some(Command::Login { service, key_env, api_base, model, default }) => {
-            login(service, key_env, api_base, model, default)
+        Some(Command::Login { service, key_env, default }) => {
+            login(service, key_env, over.api_base.clone(), over.model.clone(), default)
         }
         Some(Command::Logout { name }) => logout(name),
         Some(Command::Status) => status(),
         Some(Command::Doctor) => doctor(),
-        Some(Command::Sessions { all }) => sessions(&cwd, all),
+        Some(Command::Sessions { action, id, all, limit, output, html, yes }) => {
+            commands::sessions(&cwd, commands::SessionsArgs { action, id, all, limit, output, html, yes })
+        }
+        Some(Command::Trace { id, request, verify, output }) => {
+            commands::trace_cmd(&cwd, id.as_deref(), request, verify, output.as_deref())
+        }
+        Some(Command::Models { service }) => commands::models(&cwd, service.as_deref(), &over),
+        Some(Command::Check { service }) => commands::check(&cwd, service.as_deref(), &over),
+        Some(Command::Skills) => commands::skills(&cwd),
+        Some(Command::Mcp(cmd)) => match cmd {
+            McpCommand::List => commands::mcp_list(),
+            McpCommand::Add { name, url, headers, env, argv } => commands::mcp_add(&name, url, &headers, &env, &argv),
+            McpCommand::Remove { name } => commands::mcp_remove(&name),
+            McpCommand::Tools { server, tool, json, timeout } => {
+                commands::mcp_use(&server, tool.as_deref(), None, json, timeout)
+            }
+            McpCommand::Call { server, tool, arguments, timeout } => {
+                commands::mcp_use(&server, Some(&tool), Some(&arguments), false, timeout)
+            }
+        },
+        Some(Command::Stats { days, by_model }) => commands::stats_cmd(days, by_model),
+        Some(Command::Gc { days, dry_run }) => commands::gc(days, dry_run),
         Some(Command::Trust { revoke }) => match session::set_trust(&cwd, !revoke) {
             Ok(()) => {
                 println!("{} {}", if revoke { "No longer trusted:" } else { "Trusted:" }, cwd.display());
@@ -261,20 +396,33 @@ pub fn main() -> i32 {
         Some(Command::Rbx(cmd)) => rbx_command(cmd),
         Some(Command::Luau(LuauCommand::Check { paths })) => luau::check_paths(&paths),
         None => {
-            let over = Overrides {
-                model: cli.model.clone(),
-                provider: cli.provider.clone(),
-                api_base: cli.api_base.clone(),
-                api_key_env: cli.api_key_env.clone(),
-                effort: cli.effort.clone(),
-            };
-            let resume = match resume_dir(&cwd, cli.cont, cli.resume.as_deref()) {
+            let mut resume = match resume_dir(&cwd, cli.cont, cli.resume.as_deref()) {
                 Ok(r) => r,
                 Err(e) => {
                     eprintln!("rohand: {e}");
                     return 2;
                 }
             };
+            if cli.fork {
+                let Some(original) = resume.take() else {
+                    eprintln!("rohand: --fork goes with -c or --resume ID");
+                    return 2;
+                };
+                match session::fork(&original) {
+                    Ok(copy) => {
+                        eprintln!(
+                            "rohand: forked {} into {}",
+                            original.file_name().unwrap_or_default().to_string_lossy(),
+                            copy.file_name().unwrap_or_default().to_string_lossy()
+                        );
+                        resume = Some(copy);
+                    }
+                    Err(e) => {
+                        eprintln!("rohand: could not fork the session: {e}");
+                        return 2;
+                    }
+                }
+            }
             match cli.print {
                 Some(task) => headless(&cwd, &task, over, resume, cli.json),
                 None => ui::Interactive { cwd, over, resume, show_reasoning: cli.show_reasoning }.run(),
@@ -324,6 +472,22 @@ fn headless(cwd: &Path, task: &str, over: Overrides, resume: Option<PathBuf>, js
         eprintln!("rohand: no task given");
         return 2;
     }
+    let trusted = session::trust(cwd) == Some(true);
+    // A message command (the person's own, a trusted project's, a skill, /init, /review) is sent as its text;
+    // RoHand's own commands are interactive only.
+    let task = if task.trim_start().starts_with('/') {
+        let head = task.split_whitespace().next().unwrap_or("");
+        match crate::usercommands::expand(cwd, &task, trusted, &ui::OWN_COMMANDS) {
+            Some(text) => text,
+            None if ui::OWN_COMMANDS.contains(&head.trim_start_matches('/')) => {
+                eprintln!("rohand: {head} works in an interactive session only");
+                return 2;
+            }
+            None => task,
+        }
+    } else {
+        task
+    };
     let rt = match tokio::runtime::Runtime::new() {
         Ok(rt) => rt,
         Err(e) => {
@@ -350,7 +514,6 @@ fn headless(cwd: &Path, task: &str, over: Overrides, resume: Option<PathBuf>, js
     let dir = match resume {
         Some(d) => d,
         None => {
-            let trusted = session::trust(cwd) == Some(true);
             if !trusted && !session::project_files(cwd).is_empty() {
                 eprintln!(
                     "rohand: this folder is not trusted, so its AGENTS.md is left out (`rohand trust` changes that)"
@@ -382,6 +545,11 @@ fn headless(cwd: &Path, task: &str, over: Overrides, resume: Option<PathBuf>, js
         }
     };
     agent.set_observer(ui::observer(mode, false));
+    let settings = session::load_settings();
+    let sid = dir.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    let (pre, post) = crate::hooks::for_session(&settings, &sid, cwd);
+    agent.pre_bash_hook = pre;
+    agent.post_bash_hook = post;
     if json_out {
         println!(
             "{}",
@@ -406,6 +574,7 @@ fn headless(cwd: &Path, task: &str, over: Overrides, resume: Option<PathBuf>, js
             Err(e) => ("error".into(), e),
         }
     };
+    crate::hooks::post_turn(&settings, &sid, cwd, &status, &summary);
     if json_out {
         let m = &agent.meta;
         println!(
@@ -438,27 +607,35 @@ fn login(
     model: Option<String>,
     default: bool,
 ) -> i32 {
+    let names: Vec<&str> = commands::SERVICES.iter().map(|s| s.name).collect();
     let service = match service {
         Some(s) => s,
         None => {
-            eprintln!("Which service? openai, anthropic, or chat (an OpenAI-compatible server or gateway)");
+            eprintln!(
+                "Which service? {}, or chat (any OpenAI-compatible server or gateway, with --api-base)",
+                names.join(", ")
+            );
             let mut line = String::new();
             let _ = std::io::stdin().read_line(&mut line);
             line.trim().to_string()
         }
     };
-    let (provider, env) = match service.as_str() {
-        "openai" => (RESPONSES, key_env.unwrap_or_else(|| "OPENAI_API_KEY".into())),
-        "anthropic" | "claude" => (ANTHROPIC, key_env.unwrap_or_else(|| "ANTHROPIC_API_KEY".into())),
-        "chat" | "openai-chat" | "gateway" => {
+    let (provider, env, base, preset_model) = match (service.as_str(), commands::find_service(&service)) {
+        ("chat" | "openai-chat" | "gateway", _) => {
             if api_base.is_none() {
                 eprintln!("rohand login chat needs --api-base, e.g. --api-base https://openrouter.ai/api/v1");
                 return 2;
             }
-            (CHAT, key_env.unwrap_or_else(|| "ROHAND_CHAT_API_KEY".into()))
+            (CHAT, key_env.unwrap_or_else(|| "ROHAND_CHAT_API_KEY".into()), api_base, model)
         }
-        other => {
-            eprintln!("rohand: unknown service {other:?}; choose openai, anthropic or chat");
+        (_, Some(svc)) => (
+            svc.provider,
+            key_env.unwrap_or_else(|| svc.key_env.into()),
+            api_base.or(svc.api_base.map(str::to_string)),
+            model.or(svc.model.map(str::to_string)),
+        ),
+        (other, None) => {
+            eprintln!("rohand: unknown service {other:?}; choose one of {}, or chat", names.join(", "));
             return 2;
         }
     };
@@ -479,16 +656,16 @@ fn login(
     // The first credential decides the default by itself.
     if default || !settings.contains_key("provider") {
         settings.insert("provider".into(), json!(provider));
-        settings.remove("model");
-        settings.remove("api_base");
-        settings.remove("api_key_env");
-        if provider == CHAT {
-            settings.insert("api_base".into(), json!(api_base));
-            settings.insert("api_key_env".into(), json!(env));
-            if let Some(m) = model {
-                settings.insert("model".into(), json!(m));
-            }
-        } else if !matches!(env.as_str(), "OPENAI_API_KEY" | "ANTHROPIC_API_KEY") {
+        for key in ["model", "api_base", "api_key_env"] {
+            settings.remove(key);
+        }
+        if let Some(b) = base {
+            settings.insert("api_base".into(), json!(b));
+        }
+        if let Some(m) = preset_model {
+            settings.insert("model".into(), json!(m));
+        }
+        if !matches!(env.as_str(), "OPENAI_API_KEY" | "ANTHROPIC_API_KEY") || provider == CHAT {
             settings.insert("api_key_env".into(), json!(env));
         }
         if let Err(e) = session::save_settings(&settings) {
@@ -497,7 +674,10 @@ fn login(
         }
         println!("Saved {env} in {}; new sessions use {provider}.", auth::path().display());
     } else {
-        println!("Saved {env} in {}.", auth::path().display());
+        println!(
+            "Saved {env} in {} (`rohand login {service} --default` makes it the default).",
+            auth::path().display()
+        );
     }
     0
 }
@@ -682,24 +862,6 @@ fn doctor() -> i32 {
         None => println!("{} Studio bridge is not running; it starts on demand", style.dim("·")),
     }
     if problems == 0 { 0 } else { 1 }
-}
-
-fn sessions(cwd: &Path, all: bool) -> i32 {
-    let cwd_s = cwd.to_string_lossy().to_string();
-    let list: Vec<session::SessionInfo> =
-        session::all_sessions().into_iter().filter(|s| all || s.cwd == cwd_s).collect();
-    if list.is_empty() {
-        println!("No sessions{}.", if all { "" } else { " in this directory (--all lists every one)" });
-        return 0;
-    }
-    for s in list {
-        let when = chrono::DateTime::from_timestamp(s.updated as i64, 0)
-            .map(|t| t.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M").to_string())
-            .unwrap_or_default();
-        let place = if all { format!("  {}", s.cwd) } else { String::new() };
-        println!("{}  {when}  {:>3} turns  ${:.2}  {}{place}", s.id, s.turns, s.cost_usd, s.title.unwrap_or_default());
-    }
-    0
 }
 
 // ---- Roblox subcommands ----------------------------------------------------------------------------------------- //
@@ -942,5 +1104,16 @@ fn rbx_command(cmd: RbxCommand) -> i32 {
             eprintln!("rohand rbx: {e:#}");
             1
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::CommandFactory;
+
+    #[test]
+    fn the_command_line_is_well_formed() {
+        Cli::command().debug_assert();
     }
 }

@@ -172,6 +172,12 @@ pub fn prepare(req: &Request) -> Prepared {
         "store": false,
         "stream": cfg.stream,
     });
+    if req.tools.is_empty()
+        && let Some(m) = body.as_object_mut()
+    {
+        m.remove("tools");
+        m.remove("parallel_tool_calls");
+    }
     if let Some(effort) = &cfg.reasoning_effort {
         body["reasoning"] = json!({"effort": effort});
         body["include"] = json!(["reasoning.encrypted_content"]);

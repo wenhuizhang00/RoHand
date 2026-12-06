@@ -70,6 +70,39 @@ pub async fn fake(path: &'static str, script: Vec<Scripted>) -> Fake {
     Fake { base: format!("http://{addr}"), recorded }
 }
 
+/// A server that answers GET *path* with *body* and POST *post_path* with the scripted responses.
+pub async fn fake_with_get(
+    get_path: &'static str,
+    body: Value,
+    post_path: &'static str,
+    script: Vec<Scripted>,
+) -> Fake {
+    let queue: Queue = Arc::new(Mutex::new(script.into_iter().collect()));
+    let recorded = Recorded::default();
+    let app = Router::new()
+        .route(get_path, axum::routing::get(move || async move { axum::Json(body.clone()) }))
+        .route(
+            post_path,
+            post(|State((queue, rec)): State<(Queue, Recorded)>, headers: HeaderMap, body: Bytes| async move {
+                rec.bodies.lock().unwrap().push(serde_json::from_slice(&body).unwrap_or(Value::Null));
+                rec.headers.lock().unwrap().push(headers);
+                let next = queue.lock().unwrap().pop_front();
+                match next {
+                    Some(s) => (StatusCode::from_u16(s.status).unwrap(), [("content-type", s.content_type)], s.body)
+                        .into_response(),
+                    None => (StatusCode::INTERNAL_SERVER_ERROR, "no more scripted responses").into_response(),
+                }
+            }),
+        )
+        .with_state((queue, recorded.clone()));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    Fake { base: format!("http://{addr}"), recorded }
+}
+
 pub fn sse(events: &[Value]) -> Scripted {
     let body: String =
         events.iter().map(|e| format!("event: {}\ndata: {}\n\n", e["type"].as_str().unwrap_or("message"), e)).collect();

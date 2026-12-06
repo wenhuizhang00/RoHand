@@ -87,6 +87,8 @@ pub struct Meta {
     pub version: String,
     pub session_id: String,
     pub elapsed_s: f64,
+    /// The last request's real input size and the transcript prefix it covered (estimates for compaction).
+    pub compaction_usage: Option<Value>,
 }
 
 impl Default for Meta {
@@ -115,6 +117,7 @@ impl Default for Meta {
             version: VERSION.into(),
             session_id: uuid::Uuid::new_v4().simple().to_string(),
             elapsed_s: 0.0,
+            compaction_usage: None,
         }
     }
 }
@@ -131,6 +134,7 @@ pub enum Event {
     ContextEdit { when: String, before: usize, after: usize, tokens_before: Option<u64>, tokens_after: Option<u64> },
     Retry { reason: String, wait_s: f64, attempt: u32 },
     Turn { status_line: String },
+    Compaction { tokens_before: u64, tokens_after: Option<u64>, error: Option<String> },
     Log(String),
 }
 
@@ -304,6 +308,19 @@ pub struct Agent {
     retry_waited: f64,
     /// How bash reaches this binary (fills `{rohand}` in the prompt).
     pub rohand_cmd: String,
+    /// The person's hooks: a pre_bash hook can refuse a command; post_bash sees each one that ran.
+    pub pre_bash_hook: Option<crate::hooks::PreBash>,
+    pub post_bash_hook: Option<crate::hooks::PostBash>,
+    /// Set while the files' snapshot for /undo is taken: no command runs before it is done.
+    pub tools_gate: Option<tokio::sync::watch::Receiver<bool>>,
+    /// A compaction summary being asked for: its own prompt and items, no tools.
+    summary: Option<SummaryRequest>,
+}
+
+struct SummaryRequest {
+    cfg: Config,
+    prompt: String,
+    items: Vec<Value>,
 }
 
 impl Agent {
@@ -346,6 +363,10 @@ impl Agent {
             tools: vec![providers::bash_tool(&user)],
             retry_waited: 0.0,
             rohand_cmd: util::own_command(),
+            pre_bash_hook: None,
+            post_bash_hook: None,
+            tools_gate: None,
+            summary: None,
         })
     }
 
@@ -411,7 +432,12 @@ impl Agent {
             }
         };
         match serde_json::from_slice::<Config>(&raw) {
-            Ok(cfg) => self.cfg = cfg,
+            Ok(cfg) => match cfg.compaction.as_ref().and_then(crate::compaction::validate) {
+                Some(problem) => self.notes.push(format!(
+                    "[harness] config.json could not be used ({problem}); the previous settings stay in effect."
+                )),
+                None => self.cfg = cfg,
+            },
             Err(e) => self
                 .notes
                 .push(format!("[harness] config.json could not be read ({e}); the previous settings stay in effect.")),
@@ -440,6 +466,14 @@ impl Agent {
             .replace("{transcript_path}", &self.dir.join("transcript.json").to_string_lossy())
             .replace("{image_part}", self.provider.image_part())
             .replace("{rohand}", &self.rohand_cmd);
+        if self.cfg.progress_updates {
+            self.prompt.push_str(crate::progress::PROMPT);
+        }
+    }
+
+    /// A note for the model, delivered with the next request (e.g. that the person undid file changes).
+    pub fn add_note(&mut self, text: &str) {
+        self.notes.push(text.to_string());
     }
 
     fn append_note(&mut self, text: &str) {
@@ -611,13 +645,24 @@ impl Agent {
     }
 
     async fn send_once(&mut self, token: Option<&str>) -> Result<Response, CallError> {
-        let req = Request {
-            cfg: &self.cfg,
-            prompt: &self.prompt,
-            items: &self.items,
-            tools: &self.tools,
-            session_id: &self.meta.session_id,
-            request_ends: &self.request_ends,
+        let no_tools: Vec<Value> = Vec::new();
+        let req = match &self.summary {
+            Some(s) => Request {
+                cfg: &s.cfg,
+                prompt: &s.prompt,
+                items: &s.items,
+                tools: &no_tools,
+                session_id: &self.meta.session_id,
+                request_ends: &[],
+            },
+            None => Request {
+                cfg: &self.cfg,
+                prompt: &self.prompt,
+                items: &self.items,
+                tools: &self.tools,
+                session_id: &self.meta.session_id,
+                request_ends: &self.request_ends,
+            },
         };
         let prepared = self.provider.prepare(&req)?;
         let n = self.trace.request(&prepared.body, prepared.key, self.meta.turn, &prepared.cache_points);
@@ -665,7 +710,7 @@ impl Agent {
                     self.trace.note(Some(n), "summary", Map::from_iter([("text".to_string(), json!(text))]));
                     self.journal("reasoning", json!({"text": util::clip(&text, 20000)}));
                 }
-                if self.provider == Provider::Anthropic {
+                if self.provider == Provider::Anthropic && self.summary.is_none() {
                     let len = prepared.body["messages"].as_array().map(Vec::len).unwrap_or(0);
                     self.request_ends.push(len);
                     let excess = self.request_ends.len().saturating_sub(3);
@@ -875,6 +920,21 @@ impl Agent {
                 "bash: timeout_s must be between 1 and 86400 seconds, got {timeout}; the command was not run"
             ));
         }
+        // No command before the snapshot it could be undone to.
+        if let Some(mut gate) = self.tools_gate.clone() {
+            let cancel = self.cancel.clone();
+            tokio::select! {
+                _ = gate.wait_for(|ready| *ready) => {}
+                _ = cancel.cancelled() => return Err(Cancelled),
+            }
+        }
+        if let Some(hook) = self.pre_bash_hook.clone() {
+            let c = cmd.clone();
+            if let Ok(Some(reason)) = tokio::task::spawn_blocking(move || hook(&c)).await {
+                self.journal("tool_blocked", json!({"tool": "bash", "reason": reason}));
+                return Ok(format!("bash: blocked by hook: {reason}"));
+            }
+        }
         let cwd = PathBuf::from(&self.cfg.workdir);
         let _ = fs::create_dir_all(&cwd);
         let outfile = self.out_path(k);
@@ -952,6 +1012,10 @@ impl Agent {
             }),
             Err(_) => -1,
         };
+        if let Some(hook) = self.post_bash_hook.clone() {
+            let c = cmd.clone();
+            let _ = tokio::task::spawn_blocking(move || hook(&c, rc, dur)).await;
+        }
         let text = read_output(&outfile, &cmd);
         self.meta.bash_calls += 1;
         self.journal(
@@ -1000,6 +1064,7 @@ impl Agent {
         let resumed = self.start();
         if !resumed || self.items.is_empty() {
             let task = fs::read_to_string(self.dir.join("task.md")).unwrap_or_else(|_| "No task given.".into());
+            self.journal("user", json!({"text": task}));
             self.items = vec![self.provider.user(&[Part::Text(task)])];
             self.save_transcript(true);
             self.log(&format!(
@@ -1113,6 +1178,8 @@ impl Agent {
     async fn run_turn(&mut self, interactive: bool) -> Result<(String, String), Cancelled> {
         let start_turn = self.meta.turn;
         let mut empty_replies = 0;
+        let mut progress = self.cfg.progress_updates.then(crate::progress::Reminder::default);
+        let mut overflow_compacted = false;
         loop {
             if let Some(max) = self.cfg.max_turns
                 && self.meta.turn - start_turn >= max
@@ -1133,17 +1200,57 @@ impl Agent {
                 self.journal("user", json!({"text": text, "queued": true}));
             }
             self.meta.turn += 1;
+            if !overflow_compacted {
+                self.compact_context(false).await?;
+            }
+            if let Some(max) = self.cfg.max_cost_usd
+                && self.meta.cost_usd >= max
+            {
+                return Ok(("stopped_max_cost".into(), format!("max_cost_usd={max} reached")));
+            }
+            if let Some(note) = progress.as_mut().and_then(|p| p.note()) {
+                self.append_note(note);
+                self.journal("progress_reminder", json!({}));
+                self.save_transcript(true);
+            }
             self.observe(Event::ModelCall { turn: self.meta.turn });
+            let compacting = crate::compaction::settings(&self.cfg).enabled;
+            let checkpoint = compacting.then(|| {
+                crate::compaction::usage_checkpoint(&self.items, &self.cfg, self.provider, &self.prompt, &self.tools)
+            });
             let resp = match self.call_model().await {
                 Ok(r) => r,
                 Err(Failure::Cancelled) => return Err(Cancelled),
-                Err(Failure::Model(e)) => match self.recover(&e) {
-                    Some(true) => continue,
-                    Some(false) | None => return Ok(self.stop_for(&e)),
-                },
+                Err(Failure::Model(e)) => {
+                    if compacting && crate::compaction::overflow(e.status, e.code.as_deref(), &e.body) {
+                        if !overflow_compacted && self.compact_context(true).await? {
+                            overflow_compacted = true;
+                            continue;
+                        }
+                        let window =
+                            self.cfg.context_window.map(|w| format!(" of {}", util::thousands(w))).unwrap_or_default();
+                        return Ok((
+                            "context_full".into(),
+                            format!(
+                                "the context no longer fits the model's window{window} tokens, even after summarizing \
+                                 (last request: {} tokens before this turn)",
+                                util::thousands(self.meta.last_context_tokens)
+                            ),
+                        ));
+                    }
+                    match self.recover(&e) {
+                        Some(true) => continue,
+                        Some(false) | None => return Ok(self.stop_for(&e)),
+                    }
+                }
             };
             self.edited_pending = false; // the API accepted what was sent
             self.account(&resp);
+            overflow_compacted = false;
+            if let Some(mut c) = checkpoint {
+                c["tokens"] = json!(self.meta.last_context_tokens);
+                self.meta.compaction_usage = Some(c);
+            }
             if let Some(refusal) = &resp.refusal {
                 let category = refusal["category"].as_str().map(|c| format!(" ({c})")).unwrap_or_default();
                 self.journal("refusal", json!({"details": refusal}));
@@ -1176,6 +1283,9 @@ impl Agent {
                 continue;
             }
             empty_replies = 0;
+            if let Some(p) = progress.as_mut() {
+                p.observe(&reply);
+            }
             self.items.extend(new_items);
             if resp.incomplete {
                 let details = resp.incomplete_details.clone().unwrap_or(Value::Null);
@@ -1227,6 +1337,127 @@ impl Agent {
                 return Ok((if interactive { "replied" } else { "done" }.into(), reply));
             }
         }
+    }
+
+    /// Summarize older context when compaction is on and the context passed its threshold (or, *force*, after the API
+    /// said it no longer fits). Returns whether the transcript was replaced. A failed summary keeps the original.
+    async fn compact_context(&mut self, force: bool) -> Result<bool, Cancelled> {
+        use crate::compaction as c;
+        let opts = c::settings(&self.cfg);
+        if !opts.enabled {
+            return Ok(false);
+        }
+        let before = c::context_tokens(
+            self.meta.compaction_usage.as_ref(),
+            &self.items,
+            &self.cfg,
+            self.provider,
+            &self.prompt,
+            &self.tools,
+        );
+        let limit = c::threshold(&self.cfg, &opts);
+        if !force && limit.is_none_or(|l| before <= l) {
+            return Ok(false);
+        }
+        let Some(plan) = c::prepare(&self.items, opts.keep_recent_tokens) else { return Ok(false) };
+        let original_sha = self.transcript_sha.clone();
+        let (last_context, context_est) = (self.meta.last_context_tokens, self.context_est);
+        self.observe(Event::Log(format!("summarizing older context ({} tokens)", util::thousands(before))));
+        let mut tasks = vec![(plan.history.clone(), plan.previous.clone(), false)];
+        if !plan.prefix.is_empty() {
+            tasks.push((plan.prefix.clone(), String::new(), true));
+        }
+        let mut parts: Vec<String> = Vec::new();
+        let mut failure: Option<String> = None;
+        for (messages, previous, split) in tasks {
+            if messages.is_empty() && previous.is_empty() {
+                continue;
+            }
+            let content = c::prompt(&messages, self.provider, &previous, split);
+            let items = vec![self.provider.user(&[Part::Text(content)])];
+            let mut cfg = self.cfg.clone();
+            let mut cap = self.cfg.max_output_tokens.unwrap_or(16384);
+            if let Some(window) = self.cfg.context_window {
+                let room = window
+                    .saturating_sub(c::estimate(&Value::Array(items.clone())) + c::estimate(&json!(c::SYSTEM)) + 1024);
+                cap = cap.min(room);
+            }
+            if cap < 256 {
+                failure = Some("not enough context space to generate a summary".into());
+                break;
+            }
+            cfg.max_output_tokens = Some(cap);
+            cfg.parallel_tool_calls = true;
+            self.summary = Some(SummaryRequest { cfg, prompt: c::SYSTEM.to_string(), items });
+            let result = self.call_model().await;
+            self.summary = None;
+            match result {
+                Err(Failure::Cancelled) => {
+                    self.meta.last_context_tokens = last_context;
+                    self.context_est = context_est;
+                    return Err(Cancelled);
+                }
+                Err(Failure::Model(e)) => {
+                    failure = Some(self.failure_text(&e));
+                    break;
+                }
+                Ok(resp) => {
+                    self.account(&resp);
+                    let (_, calls, reply) = self.provider.digest(&resp, false);
+                    if resp.incomplete || !calls.is_empty() || reply.trim().is_empty() || resp.refusal.is_some() {
+                        failure = Some("the summary was empty, incomplete, refused, or contained tool calls".into());
+                        break;
+                    }
+                    parts.push(format!(
+                        "{}{}",
+                        if split { "## Current Task (Early Messages)\n" } else { "" },
+                        reply.trim()
+                    ));
+                }
+            }
+        }
+        self.meta.last_context_tokens = last_context;
+        self.context_est = context_est;
+        let summary = parts.join("\n\n");
+        let mut replacement = vec![self.provider.user(&[Part::Text(format!("{}{summary}{}", c::PREFIX, c::SUFFIX))])];
+        replacement.extend(plan.kept.iter().cloned());
+        if failure.is_none()
+            && (summary.is_empty()
+                || c::estimate(&Value::Array(replacement.clone())) >= c::estimate(&Value::Array(self.items.clone())))
+        {
+            failure = Some("the summary would not reduce the context".into());
+        }
+        // A transcript edit made meanwhile wins over a summary of the old version.
+        self.load_transcript_if_edited("before the call");
+        if failure.is_none() && self.transcript_sha != original_sha {
+            failure = Some("the transcript changed while summarizing; kept the edit".into());
+        }
+        if let Some(error) = failure {
+            self.journal("compaction_failed", json!({"error": error}));
+            self.observe(Event::Compaction { tokens_before: before, tokens_after: None, error: Some(error) });
+            self.save_meta();
+            return Ok(false);
+        }
+        let archive = self.out_dir.join(format!(
+            "compaction-{:04}-{}.json",
+            self.meta.turn,
+            &uuid::Uuid::new_v4().simple().to_string()[..8]
+        ));
+        let _ = util::write_json(&archive, &TranscriptFile { items: &self.items });
+        self.trace.edit(self.meta.turn, "compaction", &self.items.clone(), &replacement);
+        let old_items = self.items.len();
+        self.items = replacement;
+        self.request_ends.clear();
+        self.meta.compaction_usage = None;
+        let after = c::context_tokens(None, &self.items, &self.cfg, self.provider, &self.prompt, &self.tools);
+        self.context_est = Some(after);
+        self.edited_pending = true;
+        self.save_transcript(true);
+        self.save_meta();
+        self.journal("compaction", json!({"tokens_before": before, "estimated_tokens_after": after, "old_items": old_items,
+                                          "new_items": self.items.len(), "archive": archive, "reason": if force { "overflow" } else { "threshold" }}));
+        self.observe(Event::Compaction { tokens_before: before, tokens_after: Some(after), error: None });
+        Ok(true)
     }
 
     /// Repair what a rejected request says is wrong with the transcript. Some(true): try again; None: not repairable.

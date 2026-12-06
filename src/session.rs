@@ -21,7 +21,7 @@ pub const INTERACTIVE_NOTE: &str = "\nThis is an interactive session with a pers
 your turn and is shown to them; their next message continues the session.\n";
 const PROJECT_FILES: [&str; 2] = ["AGENTS.md", "CLAUDE.md"];
 /// Settings a person keeps in `~/.rohand/config.json` for every new session.
-const USER_SETTINGS: [&str; 13] = [
+const USER_SETTINGS: [&str; 16] = [
     "reasoning_effort",
     "auth",
     "bash_timeout_s",
@@ -35,6 +35,9 @@ const USER_SETTINGS: [&str; 13] = [
     "stream_max_retries",
     "stream_idle_timeout_ms",
     "tool_output_max_chars",
+    "progress_updates",
+    "compaction",
+    "image_max_bytes",
 ];
 
 pub fn sessions_dir() -> PathBuf {
@@ -140,7 +143,16 @@ pub fn create(cwd: &Path, interactive: bool, over: &Overrides) -> io::Result<Pat
     fs::create_dir_all(&dir)?;
     let prompt = if interactive { format!("{PROMPT}{INTERACTIVE_NOTE}") } else { PROMPT.to_string() };
     fs::write(dir.join("prompt.md"), prompt)?;
-    util::write_json(&dir.join("config.json"), &new_config(cwd, over))?;
+    let mut cfg = new_config(cwd, over);
+    if interactive {
+        // Someone is watching: no turn cap (they can interrupt any time), and progress updates unless they said no.
+        cfg.max_turns = None;
+        cfg.reasoning_summary = Some("auto".into());
+        if !load_settings().contains_key("progress_updates") {
+            cfg.progress_updates = true;
+        }
+    }
+    util::write_json(&dir.join("config.json"), &cfg)?;
     let info = SessionInfo {
         id,
         cwd: cwd.to_string_lossy().into(),
@@ -192,6 +204,51 @@ pub fn all_sessions() -> Vec<SessionInfo> {
         entries.filter_map(Result::ok).filter_map(|e| info(&e.path())).filter(|s| s.turns > 0).collect();
     found.sort_by(|a, b| b.updated.total_cmp(&a.updated));
     found
+}
+
+/// Go on in a copy of the session at *dir*; it stays as it was. Returns the copy's directory.
+pub fn fork(dir: &Path) -> io::Result<PathBuf> {
+    let id =
+        format!("{}-{}", chrono::Local::now().format("%Y%m%d-%H%M%S"), &uuid::Uuid::new_v4().simple().to_string()[..6]);
+    let copy = sessions_dir().join(&id);
+    fn copy_tree(from: &Path, to: &Path) -> io::Result<()> {
+        fs::create_dir_all(to)?;
+        for entry in fs::read_dir(from)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            if name == "session.lock" || name == "snapshots.json" {
+                continue;
+            }
+            let target = to.join(&name);
+            if entry.file_type()?.is_dir() {
+                copy_tree(&entry.path(), &target)?;
+            } else {
+                fs::copy(entry.path(), target)?;
+            }
+        }
+        Ok(())
+    }
+    copy_tree(dir, &copy)?;
+    let mut info = util::read_json(&copy.join("session.json")).unwrap_or(json!({}));
+    info["id"] = json!(id);
+    info["forked_from"] = json!(dir.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default());
+    info["created"] = json!(chrono::Local::now().format("%Y-%m-%dT%H:%M:%S%z").to_string());
+    util::write_json(&copy.join("session.json"), &info)?;
+    Ok(copy)
+}
+
+/// Give the session a title of the person's choosing.
+pub fn rename(dir: &Path, title: &str) -> io::Result<()> {
+    let mut info = util::read_json(&dir.join("session.json")).unwrap_or(json!({}));
+    info["title"] = json!(title.trim());
+    util::write_json(&dir.join("session.json"), &info).map(|_| ())
+}
+
+/// Delete the session and its call trace.
+pub fn remove(dir: &Path) -> io::Result<()> {
+    fs::remove_dir_all(dir)?;
+    let _ = fs::remove_dir_all(crate::trace::trace_dir(dir));
+    Ok(())
 }
 
 pub fn latest_for(cwd: &Path) -> Option<SessionInfo> {
@@ -381,6 +438,11 @@ pub fn context_block(cwd: &Path, trusted: bool, rohand: &str, studio_port: u16) 
              your task matches its description.\n{}\n</skills>",
             rows.join("\n")
         ));
+    }
+    let servers = crate::mcp::servers(&load_settings());
+    if !servers.is_empty() {
+        let names: Vec<String> = servers.keys().cloned().collect();
+        parts.push(crate::mcp::note(&names, &format!("{rohand} mcp")));
     }
     if let Some(section) = roblox::context_section(cwd, rohand, studio_port) {
         parts.push(section);

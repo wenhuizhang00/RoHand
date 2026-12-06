@@ -8,6 +8,7 @@ use std::process::Output;
 use common::{fake, responses_call, responses_reply};
 use rbx_dom_weak::{InstanceBuilder, WeakDom};
 use serde_json::Value;
+use serde_json::json;
 
 struct Env {
     home: tempfile::TempDir,
@@ -174,4 +175,286 @@ async fn rbx_and_luau_subcommands() {
     assert_eq!(check.status.code(), Some(1));
     let report = text(&check.stdout);
     assert!(report.contains("bad.luau:") && report.contains("2 files checked, 1 syntax error(s)"), "{report}");
+}
+
+// ---- more of the command line ------------------------------------------------------------------------------------ //
+
+fn session_ids(home: &Path) -> Vec<String> {
+    let mut ids: Vec<String> = std::fs::read_dir(home.join("sessions"))
+        .map(|d| d.flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect())
+        .unwrap_or_default();
+    ids.sort();
+    ids
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn message_commands_expand_in_headless_runs() {
+    let api = fake("/responses", vec![responses_reply("ok"), responses_reply("ok")]).await;
+    let env = Env::new();
+    std::fs::create_dir_all(env.home.path().join("commands")).unwrap();
+    std::fs::write(
+        env.home.path().join("commands/fix-issue.md"),
+        "---\ndescription: fix an issue\n---\nFix issue #$ARGUMENTS in the Roblox project.\n",
+    )
+    .unwrap();
+    let args = ["-p", "/fix-issue 42", "--api-base", &api.base, "--api-key-env", "ROHAND_TEST_KEY"];
+    let out = env.run(&args, Some("k")).await;
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let task = api.bodies()[0]["input"][0]["content"][0]["text"].as_str().unwrap().to_string();
+    assert!(task.trim_end().ends_with("Fix issue #42 in the Roblox project."), "{task}");
+    let review = env
+        .run(
+            &["-p", "/review focus on the spawner", "--api-base", &api.base, "--api-key-env", "ROHAND_TEST_KEY"],
+            Some("k"),
+        )
+        .await;
+    assert!(review.status.success());
+    let task = api.bodies()[1]["input"][0]["content"][0]["text"].as_str().unwrap().to_string();
+    assert!(
+        task.contains("Review my uncommitted changes") && task.trim_end().ends_with("focus on the spawner"),
+        "{task}"
+    );
+    let own = env.run(&["-p", "/model gpt-x", "--api-key-env", "ROHAND_TEST_KEY"], Some("k")).await;
+    assert_eq!(own.status.code(), Some(2));
+    assert!(text(&own.stderr).contains("interactive session only"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn sessions_export_fork_trace_and_rm() {
+    let api = fake(
+        "/responses",
+        vec![
+            responses_call("call_1", "echo exported", None),
+            responses_reply("First done."),
+            responses_reply("Fork done."),
+        ],
+    )
+    .await;
+    let env = Env::new();
+    let base = ["--api-base", api.base.as_str(), "--api-key-env", "ROHAND_TEST_KEY"];
+    let out = env.run(&[&["-p", "Export me"][..], &base].concat(), Some("k")).await;
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let ids = session_ids(env.home.path());
+    assert_eq!(ids.len(), 1);
+    let id = ids[0].clone();
+    let short = &id[..id.len() - 2];
+
+    let md = env.run(&["sessions", "export", short], None).await;
+    let md = text(&md.stdout);
+    assert!(
+        md.contains("**You**\n\nExport me")
+            && md.contains("$ echo exported\nexported\n[exit 0,")
+            && md.contains("First done."),
+        "{md}"
+    );
+    let page = env.project.path().join("page.html");
+    let out = env.run(&["sessions", "export", short, "-o", page.to_str().unwrap()], None).await;
+    assert!(out.status.success());
+    assert!(std::fs::read_to_string(&page).unwrap().starts_with("<!doctype html>"));
+
+    let table = env.run(&["trace"], None).await;
+    assert!(text(&table.stdout).contains("2 requests (0 failed)"), "{}", text(&table.stdout));
+    let verify = env.run(&["trace", short, "--verify"], None).await;
+    assert!(text(&verify.stdout).contains("2 of 2 requests rebuild exactly as sent"), "{}", text(&verify.stdout));
+    let request = env.run(&["trace", short, "--request", "1"], None).await;
+    let body: Value = serde_json::from_str(&text(&request.stdout)).unwrap();
+    assert_eq!(body["input"][0]["content"][0]["type"], "input_text");
+
+    let before = std::fs::read_to_string(env.home.path().join("sessions").join(&id).join("transcript.json")).unwrap();
+    let fork = env.run(&[&["-c", "--fork", "-p", "And in a copy"][..], &base].concat(), Some("k")).await;
+    assert!(fork.status.success(), "{}", text(&fork.stderr));
+    assert_eq!(session_ids(env.home.path()).len(), 2);
+    let after = std::fs::read_to_string(env.home.path().join("sessions").join(&id).join("transcript.json")).unwrap();
+    assert_eq!(before, after, "the original session stays as it was");
+
+    let rm = env.run(&["sessions", "rm", short, "-y"], None).await;
+    assert!(rm.status.success(), "{}", text(&rm.stderr));
+    assert!(!env.home.path().join("sessions").join(&id).exists());
+    assert!(!env.home.path().join("trace").join(&id).exists(), "its trace goes with it");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn hooks_from_settings_refuse_commands_and_hear_about_turns() {
+    let api =
+        fake("/responses", vec![responses_call("call_1", "rm -rf build", None), responses_reply("Left it.")]).await;
+    let env = Env::new();
+    let turn_file = env.home.path().join("turn.json");
+    let settings = json!({"hooks": {
+        "pre_bash": [{"command": "grep -q 'rm -rf' && { echo 'no recursive deletes here' >&2; exit 1; }; exit 0", "timeout_s": 10}],
+        "post_turn": format!("cat > {}", turn_file.display()),
+    }});
+    std::fs::write(env.home.path().join("config.json"), settings.to_string()).unwrap();
+    let out = env
+        .run(&["-p", "Clean the build", "--api-base", &api.base, "--api-key-env", "ROHAND_TEST_KEY"], Some("k"))
+        .await;
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let second = api.bodies()[1]["input"].as_array().unwrap().clone();
+    let result = second.iter().find(|i| i["type"] == "function_call_output").unwrap();
+    assert_eq!(result["output"], "bash: blocked by hook: no recursive deletes here");
+    let event: Value = serde_json::from_str(&std::fs::read_to_string(&turn_file).unwrap()).unwrap();
+    assert_eq!((event["event"].as_str(), event["status"].as_str()), (Some("post_turn"), Some("done")));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn gc_removes_what_nothing_uses() {
+    let env = Env::new();
+    let ghost = env.home.path().join("trace/ghost-session");
+    std::fs::create_dir_all(&ghost).unwrap();
+    std::fs::write(ghost.join("requests.jsonl"), "{}\n").unwrap();
+    let dry = env.run(&["gc", "--dry-run"], None).await;
+    assert!(text(&dry.stdout).contains("would remove trace/ghost-session"), "{}", text(&dry.stdout));
+    assert!(ghost.exists());
+    let real = env.run(&["gc"], None).await;
+    assert!(text(&real.stdout).contains("removed trace/ghost-session"));
+    assert!(!ghost.exists());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn models_and_check_against_a_service() {
+    let models = json!({"data": [{"id": "gpt-6.1-sol"}, {"id": "gpt-6-luna"}]});
+    let api = common::fake_with_get(
+        "/models",
+        models,
+        "/responses",
+        vec![
+            responses_call("call_1", "echo rohand-check && cat check_token.txt", None),
+            responses_reply("rohand-check ok"),
+        ],
+    )
+    .await;
+    let env = Env::new();
+    let base = ["--api-base", api.base.as_str(), "--api-key-env", "ROHAND_TEST_KEY"];
+    let listed = env.run(&[&["models"][..], &base].concat(), Some("k")).await;
+    assert!(listed.status.success(), "{}", text(&listed.stderr));
+    assert_eq!(text(&listed.stdout), "gpt-6.1-sol\ngpt-6-luna\n");
+    let check = env.run(&[&["check", "-m", "gpt-6.1-sol"][..], &base].concat(), Some("k")).await;
+    let report = text(&check.stdout);
+    assert!(check.status.success(), "{report}\n{}", text(&check.stderr));
+    assert!(
+        report.contains("2 models listed") && report.contains("function tool call (bash) accepted and executed"),
+        "{report}"
+    );
+    assert_eq!(api.bodies()[0]["reasoning"]["effort"], "low", "a check runs at low effort");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn login_presets_save_the_service_and_a_private_key() {
+    let env = Env::new();
+    let mut cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_rohand"));
+    cmd.args(["login", "openrouter"])
+        .env("ROHAND_HOME", env.home.path())
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let mut child = cmd.spawn().unwrap();
+    use tokio::io::AsyncWriteExt;
+    child.stdin.take().unwrap().write_all(b"sk-or-test-123\n").await.unwrap();
+    let out = child.wait_with_output().await.unwrap();
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let settings: Value =
+        serde_json::from_str(&std::fs::read_to_string(env.home.path().join("config.json")).unwrap()).unwrap();
+    assert_eq!(settings["provider"], "openai-chat");
+    assert_eq!(settings["api_base"], "https://openrouter.ai/api/v1");
+    assert_eq!(settings["api_key_env"], "OPENROUTER_API_KEY");
+    let auth_path = env.home.path().join("auth.json");
+    let auth: Value = serde_json::from_str(&std::fs::read_to_string(&auth_path).unwrap()).unwrap();
+    assert_eq!(auth["api_keys"]["OPENROUTER_API_KEY"], "sk-or-test-123");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(std::fs::metadata(&auth_path).unwrap().permissions().mode() & 0o777, 0o600);
+    }
+    let status = env.run(&["status"], None).await;
+    assert!(text(&status.stdout).contains("OPENROUTER_API_KEY: sk-…-123 (saved)"), "{}", text(&status.stdout));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn mcp_servers_over_stdio_are_reached_from_commands() {
+    if rohand::util::which("python3").is_none() {
+        eprintln!("skipped: python3 is not on PATH");
+        return;
+    }
+    let env = Env::new();
+    let fixture = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/fake_mcp.py");
+    let added = env.run(&["mcp", "add", "files", "--", "python3", fixture], None).await;
+    assert!(added.status.success(), "{}", text(&added.stderr));
+    assert!(text(&env.run(&["mcp", "list"], None).await.stdout).starts_with("files  python3 "));
+    let tools = env.run(&["mcp", "tools", "files"], None).await;
+    assert_eq!(text(&tools.stdout), "echo  Echo text back\nfail  Always fails\n", "{}", text(&tools.stderr));
+    let schema = env.run(&["mcp", "tools", "files", "echo"], None).await;
+    assert!(text(&schema.stdout).contains("Input schema:") && text(&schema.stdout).contains("\"required\""));
+    let call = env.run(&["mcp", "call", "files", "echo", "{\"text\": \"hello from Studio\"}"], None).await;
+    assert_eq!(text(&call.stdout), "hello from Studio\n");
+    let failed = env.run(&["mcp", "call", "files", "fail"], None).await;
+    assert_eq!(failed.status.code(), Some(1));
+    let bad = env.run(&["mcp", "call", "files", "echo", "not json"], None).await;
+    assert_eq!(bad.status.code(), Some(2));
+    let missing = env.run(&["mcp", "tools", "nope"], None).await;
+    assert!(text(&missing.stderr).contains("there are: files"));
+
+    let api = fake("/responses", vec![responses_reply("ok")]).await;
+    let out = env.run(&["-p", "Hi", "--api-base", &api.base, "--api-key-env", "ROHAND_TEST_KEY"], Some("k")).await;
+    assert!(out.status.success());
+    let task = api.bodies()[0]["input"][0]["content"][0]["text"].as_str().unwrap().to_string();
+    assert!(
+        task.contains("<mcp_servers>") && task.contains("- files") && task.contains(" mcp call <server> <tool>"),
+        "{task}"
+    );
+    assert!(env.run(&["mcp", "remove", "files"], None).await.status.success());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn mcp_servers_over_http_get_their_headers_and_session() {
+    use axum::http::HeaderMap;
+    type Seen = Vec<(String, Option<String>, Option<String>)>;
+    let seen: std::sync::Arc<std::sync::Mutex<Seen>> = Default::default();
+    let log = seen.clone();
+    let app = axum::Router::new().route(
+        "/mcp",
+        axum::routing::post(move |headers: HeaderMap, body: String| {
+            let log = log.clone();
+            async move {
+                use axum::response::IntoResponse;
+                let m: Value = serde_json::from_str(&body).unwrap();
+                let h = |k: &str| headers.get(k).and_then(|v| v.to_str().ok()).map(str::to_string);
+                log.lock().unwrap().push((m["method"].as_str().unwrap_or("").to_string(), h("authorization"), h("mcp-session-id")));
+                match m["method"].as_str() {
+                    Some("initialize") => (
+                        [("content-type", "application/json"), ("mcp-session-id", "sess-7")],
+                        json!({"jsonrpc": "2.0", "id": m["id"], "result": {"protocolVersion": "2025-06-18"}}).to_string(),
+                    )
+                        .into_response(),
+                    Some("tools/list") => (
+                        [("content-type", "text/event-stream")],
+                        format!("event: message\ndata: {}\n\n", json!({"jsonrpc": "2.0", "id": m["id"], "result": {"tools": [{"name": "spawn_part", "description": "Spawn a part"}]}})),
+                    )
+                        .into_response(),
+                    _ => axum::http::StatusCode::ACCEPTED.into_response(),
+                }
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let env = Env::new();
+    let url = format!("http://{addr}/mcp");
+    assert!(
+        env.run(&["mcp", "add", "web", "--url", &url, "--header", "Authorization=Bearer ${MCP_TEST_TOKEN}"], None)
+            .await
+            .status
+            .success()
+    );
+    let mut cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_rohand"));
+    cmd.args(["mcp", "tools", "web"]).env("ROHAND_HOME", env.home.path()).env("MCP_TEST_TOKEN", "abc");
+    let out = cmd.output().await.unwrap();
+    assert_eq!(text(&out.stdout), "spawn_part  Spawn a part\n", "{}", text(&out.stderr));
+    let seen = seen.lock().unwrap().clone();
+    assert_eq!(seen[0], ("initialize".into(), Some("Bearer abc".into()), None));
+    assert!(
+        seen.iter()
+            .skip(1)
+            .all(|(_, auth, sid)| auth.as_deref() == Some("Bearer abc") && sid.as_deref() == Some("sess-7")),
+        "{seen:?}"
+    );
 }
