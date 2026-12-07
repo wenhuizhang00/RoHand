@@ -278,7 +278,7 @@ pub fn prepare(req: &Request) -> Result<Prepared, CallError> {
         };
         body[key] = json!(n);
     }
-    for (k, v) in effort_fields(cfg.reasoning_effort.as_deref(), &host, &slug) {
+    for (k, v) in effort_fields(cfg.request_effort().as_deref(), &host, &slug) {
         body[k] = v;
     }
     Ok(Prepared {

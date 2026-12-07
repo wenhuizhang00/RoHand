@@ -491,6 +491,42 @@ async fn a_gateway_sends_each_model_to_its_api_and_pins_the_account() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_known_models_name_sets_the_effort_it_is_called_at() {
+    let chat_reply =
+        common::chat_sse(&[json!({"choices": [{"delta": {"content": "from chat"}, "finish_reason": "stop"}]})]);
+    let gw = common::fake_routes(vec![
+        ("/v1/responses", vec![responses_reply("from responses"), responses_reply("from responses")]),
+        ("/v1/messages", vec![common::anthropic_text("from messages")]),
+        ("/v1/chat/completions", vec![chat_reply]),
+    ])
+    .await;
+    let env = Env::new();
+    let settings = json!({"gateway": {"api_base": format!("{}/v1", gw.base), "api_key_env": "ROHAND_TEST_KEY"},
+                          "reasoning_effort": "low"});
+    std::fs::write(env.home.path().join("config.json"), settings.to_string()).unwrap();
+    let body = |path: &str, i: usize| gw.recorded[path].bodies.lock().unwrap()[i].clone();
+
+    let claude = env.run(&["-p", "Hi", "-m", "claude-opus-5-5-max"], Some("k")).await;
+    assert!(claude.status.success(), "{}", text(&claude.stderr));
+    assert_eq!(body("/v1/messages", 0)["model"], "claude-opus-5-5-max", "the name is sent as it is");
+    assert_eq!(body("/v1/messages", 0)["output_config"]["effort"], "max");
+
+    let gpt = env.run(&["-p", "Hi", "-m", "gpt-5.5-extra-high", "--effort", "none"], Some("k")).await;
+    assert!(gpt.status.success(), "{}", text(&gpt.stderr));
+    assert_eq!(body("/v1/responses", 0)["model"], "gpt-5.5-extra-high");
+    assert_eq!(body("/v1/responses", 0)["reasoning"]["effort"], "xhigh", "the name's level, as the API spells it");
+
+    let gemini = env.run(&["-p", "Hi", "-m", "gemini-4-neon-medium"], Some("k")).await;
+    assert!(gemini.status.success(), "{}", text(&gemini.stderr));
+    assert_eq!(text(&gemini.stdout), "from chat\n");
+    assert_eq!(body("/v1/chat/completions", 0)["reasoning_effort"], "medium");
+
+    let composer = env.run(&["-p", "Hi", "-m", "composer-2.5-fast"], Some("k")).await;
+    assert!(composer.status.success(), "{}", text(&composer.stderr));
+    assert_eq!(body("/v1/responses", 1)["reasoning"]["effort"], "low", "a name without a level keeps the setting");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn login_key_env_saves_a_key_and_leaves_the_default_alone() {
     let env = Env::new();
     let mut cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_rohand"));

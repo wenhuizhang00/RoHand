@@ -2,6 +2,7 @@
 //! one; `pricing_per_token` in a session's config.json overrides the table.
 
 use crate::config::PriceOverride;
+use crate::models;
 
 /// USD per token.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -64,6 +65,7 @@ static PRICING: &[(&str, Price)] = &[
         "gpt-5.6-luna",
         tiered(per_million(0.20, 0.02, 0.25, 1.20), per_million(0.40, 0.04, 0.50, 1.80), LONG_CONTEXT_ABOVE),
     ),
+    ("gpt-5.5", tiered(per_million(5.0, 0.50, 5.0, 30.0), per_million(10.0, 1.0, 10.0, 45.0), LONG_CONTEXT_ABOVE)),
     ("claude-fable-5-2", flat(per_million(8.0, 0.20, 10.0, 40.0))),
     ("claude-fable-5-1", flat(per_million(10.0, 0.25, 12.50, 50.0))),
     ("claude-fable-5", flat(per_million(10.0, 1.0, 12.50, 50.0))),
@@ -92,6 +94,9 @@ static PRICING: &[(&str, Price)] = &[
     ("qwen3.8-max", flat(per_million(2.0, 0.25, 2.50, 6.0))),
     ("glm-5.3", flat(per_million(1.40, 0.26, 1.40, 4.40))),
     ("grok-4.7", tiered(per_million(2.0, 0.50, 2.0, 6.0), per_million(4.0, 1.0, 4.0, 12.0), 200_000)),
+    ("composer-2.5", flat(per_million(0.50, 0.20, 0.50, 2.50))),
+    ("composer-2.5-fast", flat(per_million(3.0, 0.50, 3.0, 15.0))),
+    ("muse-wonder-1.0", flat(per_million(4.0, 0.20, 4.0, 20.0))),
 ];
 
 /// Context windows of the models above, in tokens.
@@ -106,6 +111,7 @@ static CONTEXT_WINDOWS: &[(&str, u64)] = &[
     ("gpt-5.6-sol", 262_144),
     ("gpt-5.6-terra", 372_000),
     ("gpt-5.6-luna", 262_144),
+    ("gpt-5.5", 1_050_000),
     ("claude-fable-5-2", 1_000_000),
     ("claude-opus-5-5", 1_000_000),
     ("claude-sonnet-5-5", 1_000_000),
@@ -123,16 +129,21 @@ static CONTEXT_WINDOWS: &[(&str, u64)] = &[
     ("kimi-k3", 262_144),
     ("glm-5.3", 131_072),
     ("grok-4.7", 500_000),
+    ("composer-2.5", 200_000),
+    ("composer-2.5-fast", 200_000),
+    ("muse-wonder-1.0", 1_048_576),
 ];
 
 const FAMILIES: [&str; 8] = ["claude-", "gemini-", "deepseek-", "kimi-", "qwen", "glm-", "minimax-", "grok-"];
 
 /// The model's own name without a gateway or provider prefix: gw-gpt-6-astra -> gpt-6-astra,
-/// anthropic/claude-opus-5-5 -> claude-opus-5-5, my-gateway-claude-opus-5-5@team -> claude-opus-5-5.
+/// anthropic/claude-opus-5-5 -> claude-opus-5-5, my-gateway-claude-opus-5-5@team -> claude-opus-5-5; and without the
+/// effort at the end of a known name: gpt-5.6-sol-low -> gpt-5.6-sol.
 pub fn base_model(model: &str) -> String {
-    let name = model.split('@').next().unwrap_or("");
-    let slug = name.rsplit('/').next().unwrap_or("").split(':').next().unwrap_or("");
-    let low = slug.to_lowercase();
+    if let Some(known) = models::find(model) {
+        return known.base();
+    }
+    let low = models::slug(model);
     if PRICING.iter().any(|(k, _)| *k == low) {
         return low;
     }
@@ -222,5 +233,21 @@ mod tests {
     fn knows_context_windows() {
         assert_eq!(context_window("claude-opus-5-5"), Some(1_000_000));
         assert_eq!(context_window("nope"), None);
+    }
+
+    #[test]
+    fn every_known_name_has_its_base_models_price_and_window() {
+        for known in models::all() {
+            let id = known.id();
+            let base = known.base();
+            assert!(price_for(&id).is_some() && price_for(&id) == price_for(&base), "{id} is priced as {base}");
+            assert!(context_window(&id).is_some() && context_window(&id) == context_window(&base), "{id}'s window");
+        }
+        assert_eq!(base_model("gw-claude-opus-5-5-high@team-a"), "claude-opus-5-5");
+        assert_eq!(context_window("muse-wonder-1.0-max"), Some(1_048_576));
+        assert_ne!(price_for("composer-2.5-fast"), price_for("composer-2.5"), "fast is priced on its own");
+        let t = Tokens { input: 300_000, cached: 100_000, cache_write: 0, output: 10_000 };
+        let c = cost("gpt-5.5-extra-high", None, t).unwrap();
+        assert!((c - (0.2 * 10.0 + 0.1 * 1.0 + 0.01 * 45.0)).abs() < 1e-9, "above 272K the long-context rates: {c}");
     }
 }

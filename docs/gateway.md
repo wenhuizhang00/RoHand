@@ -16,8 +16,9 @@ Responses. `rohand -m gw-claude-opus-5-5` starts a session on Claude; `rohand mo
 Switching between them in a running session with `/model` converts `transcript.json` to the other format and tells
 the model. Earlier reasoning is left out, because it only verifies for the model that wrote it.
 
-A gateway prefix such as `gw-` is ignored when looking up built-in prices and context windows. `--provider` or
-`--api-base` on the command line goes around the gateway for that session.
+A gateway prefix such as `gw-` is ignored when looking up built-in prices and context windows, and so is the effort
+level at the end of a [known model's](usage.md#known-models) name: `gw-gpt-5.6-sol-low` is priced as `gpt-5.6-sol`
+and asked for low effort. `--provider` or `--api-base` on the command line goes around the gateway for that session.
 
 ## Pinning an account
 

@@ -38,7 +38,8 @@ When changing `src/roblox/plugin.luau`, the unit test `the_built_plugin_is_valid
 - `src/mcp.rs`: the MCP client behind `rohand mcp`. Servers are reached from bash; they are never turned into tools of
   the model.
 - `src/snapshots.rs` (/undo), `hooks.rs`, `compaction.rs` (opt-in), `progress.rs`, `usercommands.rs`, `inputs.rs`
-  (images in a message), `export.rs`, `stats.rs`, `trace.rs` (the call trace), `pricing.rs`.
+  (images in a message), `export.rs`, `stats.rs`, `trace.rs` (the call trace), `pricing.rs`, `models.rs` (the models
+  known by name, and the effort a name asks for).
 - `tests/`: offline tests. `tests/common` scripts the model APIs; `studio_bridge.rs` scripts the plugin;
   `snapshots.rs` uses real git; `tests/fixtures/fake_mcp.py` is a stdio MCP server.
 - `install.sh`: the installer (rustup when needed, then `cargo install`). `docs/`: the user documentation.

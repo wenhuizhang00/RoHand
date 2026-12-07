@@ -171,8 +171,13 @@ impl Config {
         self.api_key_env.clone().filter(|s| !s.is_empty()).unwrap_or_else(|| default.to_string())
     }
 
+    /// The effort each request asks for: the one the model's name asks for (gpt-5.6-sol-low), else the setting.
+    pub fn request_effort(&self) -> Option<String> {
+        crate::models::effort_in_name(&self.model).map(str::to_string).or_else(|| self.reasoning_effort.clone())
+    }
+
     pub fn effort(&self) -> String {
-        self.reasoning_effort.clone().unwrap_or_else(|| "medium".into())
+        self.request_effort().unwrap_or_else(|| "medium".into())
     }
 }
 
@@ -196,7 +201,7 @@ fn doc() -> Value {
         "stream": "stream responses as server-sent events",
         "prompt_cache_key": "openai-responses: send the session ID as prompt_cache_key so turns share a prompt cache",
         "reasoning_effort": "reasoning effort of every model call (none | low | medium | high | xhigh | max, as the \
-                             model supports)",
+                             model supports); a model whose name ends in one (gpt-5.6-sol-low) uses that one",
         "reasoning_summary": "auto | concise | detailed: ask for reasoning summaries to show the person; null = none",
         "service_tier": "openai-responses: processing tier sent unchanged, e.g. priority; null = omit",
         "max_output_tokens": "cap on output tokens per model call; null = the model's maximum",
@@ -245,6 +250,19 @@ mod tests {
         assert_eq!(cfg.api_base(), "https://api.anthropic.com");
         assert_eq!(cfg.api_key_env(), "ANTHROPIC_API_KEY");
         assert_eq!(cfg.studio_port, DEFAULT_STUDIO_PORT);
+    }
+
+    #[test]
+    fn a_models_name_sets_its_effort() {
+        let mut cfg =
+            Config { model: "gpt-5.5-extra-high".into(), reasoning_effort: Some("low".into()), ..Default::default() };
+        assert_eq!(cfg.request_effort().as_deref(), Some("xhigh"));
+        assert_eq!(cfg.effort(), "xhigh");
+        cfg.model = "composer-2.5-fast".into();
+        assert_eq!(cfg.request_effort().as_deref(), Some("low"), "a variant that is no effort keeps the setting");
+        cfg.reasoning_effort = None;
+        assert_eq!(cfg.request_effort(), None);
+        assert_eq!(cfg.effort(), "medium");
     }
 
     #[test]

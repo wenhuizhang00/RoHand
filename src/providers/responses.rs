@@ -178,7 +178,7 @@ pub fn prepare(req: &Request) -> Prepared {
         m.remove("tools");
         m.remove("parallel_tool_calls");
     }
-    if let Some(effort) = &cfg.reasoning_effort {
+    if let Some(effort) = cfg.request_effort() {
         body["reasoning"] = json!({"effort": effort});
         body["include"] = json!(["reasoning.encrypted_content"]);
         if let Some(summary) = &cfg.reasoning_summary {
